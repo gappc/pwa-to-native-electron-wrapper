@@ -73,6 +73,7 @@ The project uses a simple bash-syntax configuration file.
 | `START_MINIMIZED` | *No* | Set to `"true"` to start the app minimized to the system tray. |
 | `INSTALL_AS_DESKTOP_APP`| *No* | Set to `"true"` to automatically install the `.desktop` file to your `~/.local/share/applications/` directory so the app appears in your system app launcher. |
 | `INSTALL_DEPENDENCIES_AFTER_CREATION`| *No* | Set to `"true"` to automatically run `npm install` inside the generated application folder after creation. |
+| `PROTOCOL_HANDLERS` | *No* | Space-separated list of protocols (e.g. `teams https`). Registers the app as a handler and enables deep linking for these schemes. |
 
 ### Examples
 

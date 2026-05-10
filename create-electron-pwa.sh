@@ -21,6 +21,7 @@ show_help() {
     echo "  START_MINIMIZED=\"true|false\""
     echo "  INSTALL_AS_DESKTOP_APP=\"true|false\""
     echo "  INSTALL_DEPENDENCIES_AFTER_CREATION=\"true|false\""
+    echo "  PROTOCOL_HANDLERS=\"protocol1 protocol2\" (e.g. \"teams https\")"
     exit 1
 }
 
@@ -78,12 +79,40 @@ cat <<EOF > main.js
 const { app, BrowserWindow, Tray, Menu } = require('electron');
 const path = require('path');
 
-let mainWindow;
-let tray;
-
 const APP_NAME = "$APP_NAME";
 const APP_URL = "$APP_URL";
-const START_MINIMIZED = "${START_MINIMIZED:-false}";
+const START_MINIMIZED = "\${START_MINIMIZED:-false}";
+const PROTOCOL_HANDLERS = "${PROTOCOL_HANDLERS:-}";
+
+function getUrlFromArgs(args) {
+  return args.find(arg => {
+    try {
+      const url = new URL(arg);
+      return arg.startsWith('https://') || (PROTOCOL_HANDLERS && PROTOCOL_HANDLERS.split(' ').some(p => arg.startsWith(p + ':')));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function handleUrl(url) {
+  if (!url || !mainWindow) return;
+  const isTrusted = url.startsWith('https://') || (PROTOCOL_HANDLERS && PROTOCOL_HANDLERS.split(' ').some(p => url.startsWith(p + ':')));
+  if (isTrusted) {
+     try {
+       const parsedUrl = new URL(url);
+       if (parsedUrl.protocol !== 'https:') {
+         parsedUrl.protocol = 'https:';
+         url = parsedUrl.toString();
+       }
+     } catch (e) {}
+
+     mainWindow.loadURL(url);
+     if (mainWindow.isMinimized()) mainWindow.restore();
+     mainWindow.show();
+     mainWindow.focus();
+  }
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -98,15 +127,15 @@ function createWindow() {
   });
 
   mainWindow.setMenu(null);
-  mainWindow.loadURL(APP_URL);
+  
+  const startUrl = getUrlFromArgs(process.argv) || APP_URL;
+  mainWindow.loadURL(startUrl);
 
   mainWindow.on('page-title-updated', (event, title) => {
-    // Many PWAs (like WhatsApp, Slack, Discord) format their title as "(X) App Name" 
-    // when there are unread notifications.
     const match = title.match(/^\((\d+)\)/);
     if (match) {
       const unreadCount = parseInt(match[1], 10);
-      if (tray) tray.setToolTip(\`$APP_NAME (\${unreadCount} unread)\`);
+      if (tray) tray.setToolTip(\`${APP_NAME} (\${unreadCount} unread)\`);
       if (app.setBadgeCount) app.setBadgeCount(unreadCount);
     } else {
       if (tray) tray.setToolTip(APP_NAME);
@@ -162,12 +191,33 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow) mainWindow.show();
+  app.on('second-instance', (event, commandLine) => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      const url = getUrlFromArgs(commandLine);
+      if (url) {
+        handleUrl(url);
+      } else {
+        mainWindow.show();
+      }
+    }
+  });
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    handleUrl(url);
   });
 
   app.whenReady().then(() => {
     app.userAgentFallback = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    if (PROTOCOL_HANDLERS) {
+      PROTOCOL_HANDLERS.split(' ').forEach(protocol => {
+        if (protocol && !app.isDefaultProtocolClient(protocol)) {
+          app.setAsDefaultProtocolClient(protocol);
+        }
+      });
+    }
 
     createWindow();
     createTray();
@@ -202,15 +252,23 @@ fi
 APP_DIR="$(pwd)"
 DESKTOP_FILE="${APP_NAME// /_}.desktop"
 
+MIME_TYPES=""
+if [[ -n "$PROTOCOL_HANDLERS" ]]; then
+    for protocol in $PROTOCOL_HANDLERS; do
+        MIME_TYPES+="x-scheme-handler/$protocol;"
+    done
+fi
+
 cat <<EOF > "$DESKTOP_FILE"
 [Desktop Entry]
 Name=$APP_NAME
-Exec=$APP_DIR/node_modules/electron/dist/electron $APP_DIR --no-sandbox
+Exec=$APP_DIR/node_modules/electron/dist/electron $APP_DIR --no-sandbox %u
 Terminal=false
 Type=Application
 Icon=$APP_DIR/icon.png
 StartupWMClass=$FOLDER_NAME
 Categories=Network;WebBrowser;
+$( [[ -n "$MIME_TYPES" ]] && echo "MimeType=$MIME_TYPES" )
 EOF
 
 # ---------------- README ----------------
@@ -256,6 +314,7 @@ Config:
 * START_ON_LOGIN: ${START_ON_LOGIN:-false}
 * START_MINIMIZED: ${START_MINIMIZED:-false}
 * INSTALL_AS_DESKTOP_APP: ${INSTALL_AS_DESKTOP_APP:-false}
+* PROTOCOL_HANDLERS: ${PROTOCOL_HANDLERS:-none}
 EOF
 
 if [[ "$START_ON_LOGIN" == "true" ]]; then
