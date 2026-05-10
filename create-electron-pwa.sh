@@ -307,6 +307,9 @@ Optional (GNOME tray support, recommended for Ubuntu 24.10 and 25.10):
 To ensure the tray icon is visible in the top bar, you may need the AppIndicator extension:
 sudo apt install gnome-shell-extension-appindicator libayatana-appindicator3-1
 
+Optional (Deep Linking & Protocol Handlers):
+If PROTOCOL_HANDLERS was set, the app registers these protocols with the OS. For full system-wide interception of HTTPS links (like Teams or ClickUp links in Thunderbird), you can configure a smart router script. See the root project README for advanced routing setup.
+
 Config:
 
 * APP_NAME: $APP_NAME

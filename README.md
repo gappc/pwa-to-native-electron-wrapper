@@ -59,6 +59,28 @@ If you are seeing a placeholder icon in the menu bar (tray) or the dock:
 2.  **Wayland Compatibility**: The script now automatically adds `StartupWMClass` to the `.desktop` file. This helps GNOME associate the running window with the correct icon. If you are using an older version of the script, regenerate your app or manually add `StartupWMClass=<FOLDER_NAME>` to your `.desktop` file.
 3.  **Correct Icon Format**: Ensure your `ICON_FILE` is a valid PNG image. 256x256 or 512x512 pixels is recommended. If no icon is provided, the script now uses a default fallback icon.
 
+## Deep Linking & Protocol Handlers
+
+You can enable deep linking (e.g. `teams://` or `clickup://`) by defining `PROTOCOL_HANDLERS` in your config file. The generated app will register these with the OS (adding `MimeType` entries in the `.desktop` file) and will intercept them if the app is already running or being launched.
+
+*Note: The generated Electron app automatically converts registered custom protocols back to `https://` before loading them. This ensures the native web application can correctly handle the deep link.*
+
+### Linux Smart Router (Advanced HTTPS Interception)
+
+On Linux, there is no native "App URI Handler" system to intercept domain-specific `https://` links directly from background apps like Thunderbird. To force a specific `https://` domain (like Microsoft Teams or ClickUp) to open in your generated PWA instead of your default browser, use the included Smart Router.
+
+1. Ensure the PWA is built and its `.desktop` file is installed in `~/.local/share/applications/`.
+2. Run the router setup script:
+   ```bash
+   ./setup-pwa-router.sh
+   ```
+3. This creates an invisible `pwa-router.desktop` and sets it as your system's default web browser.
+4. When you click a link, the router intercepts it:
+   - If it matches a defined domain (e.g. `https://link-inbox.clickup.com*`), it launches the respective PWA and seamlessly extracts the tracking link to bypass the web landing page.
+   - If it doesn't match, it passes the link seamlessly to your regular browser (e.g. Brave/Firefox).
+
+To modify the routing logic, edit `setup-pwa-router.sh` and run it again.
+
 ## Configuration File Structure
 
 The project uses a simple bash-syntax configuration file. 
