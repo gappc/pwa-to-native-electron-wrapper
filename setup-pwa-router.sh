@@ -14,6 +14,23 @@ URL="$1"
 
 if [[ "$URL" == https://teams.microsoft.com/* ]] || [[ "$URL" == http://teams.microsoft.com/* ]]; then
     gtk-launch Microsoft_Teams.desktop "$URL"
+elif [[ "$URL" == https://link-inbox.clickup.com* ]] || [[ "$URL" == http://link-inbox.clickup.com* ]]; then
+    # ClickUp uses nested tracking links. Extract the real destination to bypass the landing page.
+    REAL_URL=$(python3 -c "
+import sys, urllib.parse, re
+url = sys.argv[1]
+match = re.search(r'CL0/(https.*)/\d+/', url)
+if match:
+    innerUrl = urllib.parse.unquote(match.group(1))
+    parsed = urllib.parse.urlparse(innerUrl)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if 'redirect' in qs:
+        print(urllib.parse.unquote(qs['redirect'][0]))
+        sys.exit(0)
+print(url)
+" "$URL")
+
+    gtk-launch ClickUp.desktop "$REAL_URL"
 else
     gtk-launch brave-browser.desktop "$URL"
 fi
