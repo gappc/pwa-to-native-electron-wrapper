@@ -81,7 +81,7 @@ const path = require('path');
 
 const APP_NAME = "$APP_NAME";
 const APP_URL = "$APP_URL";
-const START_MINIMIZED = "\${START_MINIMIZED:-false}";
+const START_MINIMIZED = "${START_MINIMIZED:-false}";
 const PROTOCOL_HANDLERS = "${PROTOCOL_HANDLERS:-}";
 
 function getUrlFromArgs(args) {
@@ -320,6 +320,31 @@ Config:
 * PROTOCOL_HANDLERS: ${PROTOCOL_HANDLERS:-none}
 EOF
 
+# Dependencies are installed before the launcher entries so that a failed install
+# never leaves behind a shortcut pointing at a binary that does not exist.
+if [[ "$INSTALL_DEPENDENCIES_AFTER_CREATION" == "true" ]]; then
+    echo "Installing dependencies..."
+    npm install
+
+    # Electron's postinstall step can fail to unpack its download while still
+    # exiting 0, leaving node_modules/electron without the actual binary.
+    if [[ ! -x "node_modules/electron/dist/electron" ]]; then
+        ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version" 2>/dev/null || echo "<version>")"
+        echo ""
+        echo "Error: electron was installed but its binary is missing:"
+        echo "  $APP_DIR/node_modules/electron/dist/electron"
+        echo ""
+        echo "This means electron's postinstall failed to unpack the downloaded archive."
+        echo "To recover, extract the cached archive by hand:"
+        echo "  cd app/$FOLDER_NAME/node_modules/electron"
+        echo "  unzip -q ~/.cache/electron/*/electron-v$ELECTRON_VERSION-linux-x64.zip -d dist"
+        echo "  printf 'electron' > path.txt"
+        echo ""
+        echo "Launcher entries were not installed. Re-run this script once electron unpacks correctly."
+        exit 1
+    fi
+fi
+
 if [[ "$START_ON_LOGIN" == "true" ]]; then
     mkdir -p ~/.config/autostart/
     cp "$DESKTOP_FILE" ~/.config/autostart/
@@ -331,11 +356,6 @@ if [[ "$INSTALL_AS_DESKTOP_APP" == "true" ]]; then
     cp "$DESKTOP_FILE" ~/.local/share/applications/
     update-desktop-database ~/.local/share/applications/
     echo "Desktop shortcut installed: you can now launch '$APP_NAME' from your app menu."
-fi
-
-if [[ "$INSTALL_DEPENDENCIES_AFTER_CREATION" == "true" ]]; then
-    echo "Installing dependencies..."
-    npm install
 fi
 
 echo "Done!"
