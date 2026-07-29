@@ -116,3 +116,15 @@ START_ON_LOGIN="true"
 INSTALL_AS_DESKTOP_APP="true"
 INSTALL_DEPENDENCIES_AFTER_CREATION="true"
 ```
+
+## Tests
+
+```bash
+./test/test-create-electron-pwa.sh
+```
+
+Covers config substitution into the generated `main.js` and the handling of a
+failed Electron install. Each case runs the generator against a throwaway
+directory and an isolated `HOME`, with `npm` stubbed out, so your `app/` folder
+and real desktop-entry and autostart directories are left alone and nothing is
+downloaded.
