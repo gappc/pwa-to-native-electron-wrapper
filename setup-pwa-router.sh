@@ -12,9 +12,19 @@ cat <<'EOF' > "$ROUTER_BIN"
 #!/bin/bash
 URL="$1"
 
-if [[ "$URL" == https://teams.microsoft.com/* ]] || [[ "$URL" == http://teams.microsoft.com/* ]]; then
+# Each host is matched both bare and with a path, so that "https://host" routes
+# the same as "https://host/foo". teams.cloud.microsoft is the current Teams host;
+# teams.microsoft.com is kept so links in older mails and calendar invites still
+# open in the app. These match the exact host rather than *.cloud.microsoft, which
+# would also swallow Outlook and the other Microsoft 365 apps.
+case "$URL" in
+https://teams.cloud.microsoft|https://teams.cloud.microsoft/*|\
+http://teams.cloud.microsoft|http://teams.cloud.microsoft/*|\
+https://teams.microsoft.com|https://teams.microsoft.com/*|\
+http://teams.microsoft.com|http://teams.microsoft.com/*)
     gtk-launch Microsoft_Teams.desktop "$URL"
-elif [[ "$URL" == https://link-inbox.clickup.com* ]] || [[ "$URL" == http://link-inbox.clickup.com* ]]; then
+    ;;
+https://link-inbox.clickup.com*|http://link-inbox.clickup.com*)
     # ClickUp uses nested tracking links. Extract the real destination to bypass the landing page.
     REAL_URL=$(python3 -c "
 import sys, urllib.parse, re
@@ -31,9 +41,11 @@ print(url)
 " "$URL")
 
     gtk-launch ClickUp.desktop "$REAL_URL"
-else
+    ;;
+*)
     gtk-launch brave-browser.desktop "$URL"
-fi
+    ;;
+esac
 EOF
 
 chmod +x "$ROUTER_BIN"

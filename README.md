@@ -121,10 +121,16 @@ INSTALL_DEPENDENCIES_AFTER_CREATION="true"
 
 ```bash
 ./test/test-create-electron-pwa.sh
+./test/test-pwa-router.sh
 ```
 
-Covers config substitution into the generated `main.js` and the handling of a
-failed Electron install. Each case runs the generator against a throwaway
-directory and an isolated `HOME`, with `npm` stubbed out, so your `app/` folder
-and real desktop-entry and autostart directories are left alone and nothing is
+`test-create-electron-pwa.sh` covers config substitution into the generated
+`main.js`, the generated `package.json`, and the handling of a failed Electron
+install. Each case runs the generator against a throwaway directory and an
+isolated `HOME`, with `npm` stubbed out, so your `app/` folder and real
+desktop-entry and autostart directories are left alone and nothing is
 downloaded.
+
+`test-pwa-router.sh` covers the URL routing rules. It extracts the router body
+from `setup-pwa-router.sh` and runs it against a stubbed `gtk-launch`, so the
+installer never runs and your default-browser setting is untouched.

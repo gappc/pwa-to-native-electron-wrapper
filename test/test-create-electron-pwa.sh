@@ -113,6 +113,25 @@ grep -q "Done!" <<<"$OUT"; check "prints 'Done!'" $?
 [[ -f "$T4/home/.local/share/applications/Test_App.desktop" ]]; check "desktop shortcut installed" $?
 [[ -f "$T4/home/.config/autostart/Test_App.desktop" ]]; check "autostart entry installed" $?
 
+# ---------------------------------------------------------------
+echo "TEST 5: generated package.json opts electron out of npm install-script blocking"
+# ---------------------------------------------------------------
+T5="$BASE/t5"; mkdir -p "$T5"; cd "$T5"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+CFG
+HOME="$T5/home" bash "$GEN" test.config >/dev/null 2>&1
+PKG="app/test-app/package.json"
+node -e "process.exit(require('./$PKG').allowScripts?.electron === true ? 0 : 1)" 2>/dev/null
+check "allowScripts.electron is true (npm >= 11 runs electron's postinstall)" $?
+# Unpinned, so it keeps applying as electron resolves to new patch releases.
+node -e "process.exit(Object.keys(require('./$PKG').allowScripts).every(k => !k.includes('@')) ? 0 : 1)" 2>/dev/null
+check "allowScripts key is unpinned (no pkg@version)" $?
+node -e "process.exit(require('./$PKG').dependencies.electron === '^40.0.0' ? 0 : 1)" 2>/dev/null
+check "electron dependency is ^40.0.0" $?
+
 echo ""
 echo "=============================="
 echo "PASSED: $PASS   FAILED: $FAIL"

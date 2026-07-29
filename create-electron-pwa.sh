@@ -58,6 +58,10 @@ cd "app/$FOLDER_NAME"
 
 # ---------------- package.json ----------------
 
+# "allowScripts" opts electron out of npm's install-script blocking (npm >= 11).
+# Without it electron's postinstall never runs, so the binary is never
+# downloaded and the app cannot start. The key is deliberately unpinned so it
+# keeps applying as electron resolves to new patch releases.
 cat <<EOF > package.json
 {
   "name": "$FOLDER_NAME",
@@ -68,7 +72,10 @@ cat <<EOF > package.json
     "start": "electron . --no-sandbox"
   },
   "dependencies": {
-    "electron": "^28.0.0"
+    "electron": "^40.0.0"
+  },
+  "allowScripts": {
+    "electron": true
   }
 }
 EOF
@@ -334,8 +341,11 @@ if [[ "$INSTALL_DEPENDENCIES_AFTER_CREATION" == "true" ]]; then
         echo "Error: electron was installed but its binary is missing:"
         echo "  $APP_DIR/node_modules/electron/dist/electron"
         echo ""
-        echo "This means electron's postinstall failed to unpack the downloaded archive."
-        echo "To recover, extract the cached archive by hand:"
+        echo "electron's postinstall either did not run or failed to unpack its archive."
+        echo "If npm reported 'allow-scripts', the install script was blocked; approve it with:"
+        echo "  cd app/$FOLDER_NAME && npm approve-scripts electron && npm install"
+        echo ""
+        echo "Otherwise, extract the cached archive by hand:"
         echo "  cd app/$FOLDER_NAME/node_modules/electron"
         echo "  unzip -q ~/.cache/electron/*/electron-v$ELECTRON_VERSION-linux-x64.zip -d dist"
         echo "  printf 'electron' > path.txt"
