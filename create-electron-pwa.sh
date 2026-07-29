@@ -46,6 +46,13 @@ if [[ -n "$ICON_FILE" && "$ICON_FILE" != /* ]]; then
     ICON_FILE="$(pwd)/$ICON_FILE"
 fi
 
+# The .desktop basename ties three things together: the XDG application ID
+# Electron reports on Wayland, WM_CLASS on X11, and the app URI it broadcasts for
+# Unity launcher badges. If any of them disagrees with the installed file, the
+# badge silently does nothing, so derive the name once and reuse it everywhere.
+DESKTOP_BASE="${APP_NAME// /_}"
+DESKTOP_FILE="$DESKTOP_BASE.desktop"
+
 # Clean output folder if it exists
 if [[ -d "app/$FOLDER_NAME" ]]; then
     echo "Cleaning existing output folder: app/$FOLDER_NAME"
@@ -193,6 +200,12 @@ function createTray() {
 
 app.setName("$FOLDER_NAME");
 
+// Must match the installed .desktop filename and be set before 'ready'. Electron
+// would otherwise infer a name from setName() above, and that inferred value is
+// what it broadcasts for Unity launcher badges. If it names a .desktop file that
+// does not exist, setBadgeCount() still returns true but no badge ever appears.
+app.setDesktopName("$DESKTOP_FILE");
+
 const gotLock = app.requestSingleInstanceLock();
 
 if (!gotLock) {
@@ -257,7 +270,6 @@ fi
 # ---------------- .desktop ----------------
 
 APP_DIR="$(pwd)"
-DESKTOP_FILE="${APP_NAME// /_}.desktop"
 
 MIME_TYPES=""
 if [[ -n "$PROTOCOL_HANDLERS" ]]; then
@@ -273,7 +285,7 @@ Exec=$APP_DIR/node_modules/electron/dist/electron $APP_DIR --no-sandbox %u
 Terminal=false
 Type=Application
 Icon=$APP_DIR/icon.png
-StartupWMClass=$FOLDER_NAME
+StartupWMClass=$DESKTOP_BASE
 Categories=Network;WebBrowser;
 $( [[ -n "$MIME_TYPES" ]] && echo "MimeType=$MIME_TYPES" )
 EOF

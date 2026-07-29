@@ -134,3 +134,26 @@ downloaded.
 `test-pwa-router.sh` covers the URL routing rules. It extracts the router body
 from `setup-pwa-router.sh` and runs it against a stubbed `gtk-launch`, so the
 installer never runs and your default-browser setting is untouched.
+
+### Checking unread-count badges by hand
+
+On Linux, badges go through the Unity launcher API, and `app.setBadgeCount()`
+returns `true` even when nothing can possibly appear — so it cannot be trusted
+as a signal. Watch the DBus traffic instead:
+
+```bash
+dbus-monitor --session "interface='com.canonical.Unity.LauncherEntry'"
+```
+
+The broadcast app URI must name an **installed** `.desktop` file:
+
+```
+string "application://Microsoft_Teams.desktop"     # resolves -> badge shows
+string "application://microsoft-teams.desktop"     # no such file -> silently ignored
+```
+
+This is why `main.js` calls `app.setDesktopName()`; without it Electron infers a
+name from `app.setName()` that need not match the installed file. The generator
+tests assert the two agree. To trigger a badge without waiting for real unread
+messages, point the app at a local page that sets `document.title` to something
+like `(4) Chat`, which is the format the title handler matches.

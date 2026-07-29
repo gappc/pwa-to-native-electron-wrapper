@@ -132,6 +132,38 @@ check "allowScripts key is unpinned (no pkg@version)" $?
 node -e "process.exit(require('./$PKG').dependencies.electron === '^40.0.0' ? 0 : 1)" 2>/dev/null
 check "electron dependency is ^40.0.0" $?
 
+# ---------------------------------------------------------------
+echo "TEST 6: app identity matches the installed .desktop file (Unity launcher badges)"
+# ---------------------------------------------------------------
+# Electron broadcasts "application://<desktopName>" for badge updates. If that
+# names a .desktop file that is not installed, setBadgeCount() still returns
+# true and no badge ever appears, so assert the names agree. Both sides are read
+# back from the generated output rather than hardcoded, to catch drift.
+T6="$BASE/t6"; mkdir -p "$T6"; cd "$T6"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+CFG
+HOME="$T6/home" bash "$GEN" test.config >/dev/null 2>&1
+
+DESKTOP_PATH=$(find app/test-app -maxdepth 1 -name '*.desktop' | head -1)
+DESKTOP_NAME=$(basename "$DESKTOP_PATH" 2>/dev/null)
+DECLARED=$(grep -oP '(?<=app\.setDesktopName\(")[^"]+' app/test-app/main.js)
+WMCLASS=$(grep -oP '(?<=^StartupWMClass=).*' "$DESKTOP_PATH" 2>/dev/null)
+echo "  .desktop=$DESKTOP_NAME  setDesktopName=$DECLARED  StartupWMClass=$WMCLASS"
+
+[[ -n "$DESKTOP_NAME" ]]; check "a .desktop file was generated" $?
+[[ -n "$DECLARED" ]]; check "main.js calls app.setDesktopName()" $?
+[[ "$DECLARED" == "$DESKTOP_NAME" ]]; check "setDesktopName matches the .desktop filename" $?
+[[ "$WMCLASS" == "${DESKTOP_NAME%.desktop}" ]]; check "StartupWMClass matches the .desktop basename" $?
+# setDesktopName must precede app.whenReady(), or Electron ignores it.
+node -e "
+const s=require('fs').readFileSync('app/test-app/main.js','utf8');
+process.exit(s.indexOf('setDesktopName') < s.indexOf('whenReady') ? 0 : 1)
+" 2>/dev/null
+check "setDesktopName is called before whenReady()" $?
+
 echo ""
 echo "=============================="
 echo "PASSED: $PASS   FAILED: $FAIL"
