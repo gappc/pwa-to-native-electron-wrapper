@@ -90,8 +90,9 @@ EOF
 # ---------------- main.js ----------------
 
 cat <<EOF > main.js
-const { app, BrowserWindow, Tray, Menu } = require('electron');
+const { app, BrowserWindow, Tray, Menu, session } = require('electron');
 const path = require('path');
+const persistSessionCookies = require('./persist-session-cookies');
 
 const APP_NAME = "$APP_NAME";
 const APP_URL = "$APP_URL";
@@ -200,6 +201,7 @@ function createTray() {
 
 app.setName("$FOLDER_NAME");
 
+
 // Must match the installed .desktop filename and be set before 'ready'. Electron
 // would otherwise infer a name from setName() above, and that inferred value is
 // what it broadcasts for Unity launcher badges. If it names a .desktop file that
@@ -229,6 +231,8 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    persistSessionCookies(session.defaultSession.cookies);
+
     app.userAgentFallback = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
     if (PROTOCOL_HANDLERS) {
@@ -247,6 +251,48 @@ if (!gotLock) {
 app.on('activate', () => {
   if (mainWindow) mainWindow.show();
 });
+EOF
+
+# ---------------- persist-session-cookies.js ----------------
+
+cat <<'EOF' > persist-session-cookies.js
+// Electron never writes session cookies (cookies without an expiry) to disk, so
+// they are gone after every restart. Some web apps rely on them surviving, the
+// way a browser with "continue where you left off" keeps them. Microsoft Teams,
+// for example, keeps the key that encrypts its saved login tokens in one
+// (msal.cache.encryption). Losing it forces a new sign-in after every reboot.
+//
+// Fix: whenever a session cookie is stored, store it again with a long expiry.
+// Deleting cookies (e.g. on logout) still works as before.
+
+// Chromium caps cookie lifetimes at 400 days.
+const LIFETIME_SECONDS = 400 * 24 * 60 * 60;
+
+function toPersistent(cookie) {
+  const host = cookie.domain.replace(/^\./, '');
+  const details = {
+    url: `${cookie.secure ? 'https' : 'http'}://${host}${cookie.path || '/'}`,
+    name: cookie.name,
+    value: cookie.value,
+    path: cookie.path,
+    secure: cookie.secure,
+    httpOnly: cookie.httpOnly,
+    sameSite: cookie.sameSite,
+    expirationDate: Date.now() / 1000 + LIFETIME_SECONDS
+  };
+  // Leaving out domain keeps a host-only cookie host-only.
+  if (!cookie.hostOnly) details.domain = cookie.domain;
+  return details;
+}
+
+module.exports = function persistSessionCookies(cookies) {
+  cookies.on('changed', (event, cookie, cause, removed) => {
+    if (removed || !cookie.session) return;
+    cookies.set(toPersistent(cookie))
+      .then(() => cookies.flushStore())
+      .catch(err => console.warn(`Could not persist cookie ${cookie.name}: ${err.message}`));
+  });
+};
 EOF
 
 # ---------------- preload.js ----------------

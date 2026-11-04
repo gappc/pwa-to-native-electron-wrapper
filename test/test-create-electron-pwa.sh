@@ -164,6 +164,64 @@ process.exit(s.indexOf('setDesktopName') < s.indexOf('whenReady') ? 0 : 1)
 " 2>/dev/null
 check "setDesktopName is called before whenReady()" $?
 
+# ---------------------------------------------------------------
+echo "TEST 7: session cookies are made persistent (logins survive a reboot)"
+# ---------------------------------------------------------------
+# Electron never writes session cookies (no expiry) to disk. Teams' MSAL keeps
+# the key that encrypts its saved tokens in such a cookie, so every restart left
+# the tokens unreadable and forced a new sign-in. The generated module is run
+# in plain node against a fake cookie store, so electron is not needed.
+T7="$BASE/t7"; mkdir -p "$T7"; cd "$T7"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+CFG
+HOME="$T7/home" bash "$GEN" test.config >/dev/null 2>&1
+MOD="$T7/app/test-app/persist-session-cookies.js"
+
+[[ -f "$MOD" ]]; check "persist-session-cookies.js is generated" $?
+grep -q "require('./persist-session-cookies')" app/test-app/main.js
+check "main.js loads persist-session-cookies.js" $?
+
+OUT=$(node - "$MOD" <<'JS' 2>&1
+const EventEmitter = require('events');
+const persist = require(process.argv[2]);
+const store = new EventEmitter();
+const calls = [];
+store.set = async (d) => { calls.push(d); };
+store.flushStore = async () => {};
+store.get = async () => [];
+persist(store);
+const now = Date.now() / 1000;
+const emit = (c, removed = false) => store.emit('changed', {}, c, 'explicit', removed);
+// 1. host-only session cookie, like msal.cache.encryption
+emit({ name: 'msal.cache.encryption', value: 'k', domain: 'teams.cloud.microsoft', hostOnly: true,
+       path: '/', secure: true, httpOnly: false, session: true, sameSite: 'lax' });
+// 2. domain session cookie
+emit({ name: 'd', value: 'v', domain: '.microsoftonline.com', hostOnly: false,
+       path: '/x', secure: true, httpOnly: true, session: true, sameSite: 'no_restriction' });
+// 3. already persistent -> untouched
+emit({ name: 'p', value: 'v', domain: 'a.com', hostOnly: true, path: '/', secure: true,
+       session: false, expirationDate: now + 60 });
+// 4. removal of a session cookie -> untouched (logout must still work)
+emit({ name: 'gone', value: '', domain: 'a.com', hostOnly: true, path: '/', secure: true, session: true }, true);
+setTimeout(() => {
+  const ok = [];
+  ok.push(calls.length === 2);
+  const [a, b] = calls;
+  ok.push(a && a.url === 'https://teams.cloud.microsoft/' && a.domain === undefined && a.name === 'msal.cache.encryption'
+          && a.value === 'k' && a.sameSite === 'lax' && a.expirationDate > now + 86400 * 300);
+  ok.push(b && b.url === 'https://microsoftonline.com/x' && b.domain === '.microsoftonline.com'
+          && b.httpOnly === true && b.path === '/x' && b.expirationDate > now + 86400 * 300);
+  console.log(JSON.stringify(calls));
+  process.exit(ok.every(Boolean) ? 0 : 1);
+}, 50);
+JS
+); RC=$?
+echo "  set() calls: $OUT" | cut -c1-300
+[[ "$RC" == "0" ]]; check "session cookies are re-set with a long expiry; persistent and removed ones are left alone" $?
+
 echo ""
 echo "=============================="
 echo "PASSED: $PASS   FAILED: $FAIL"
