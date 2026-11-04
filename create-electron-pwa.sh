@@ -201,6 +201,16 @@ function createTray() {
 
 app.setName("$FOLDER_NAME");
 
+// On logout or power-off systemd sends SIGTERM to all of the app's processes at
+// once. The GPU helper dies, Chromium cannot relaunch it and would abort with
+// "GPU process isn't usable" instead of finishing its clean shutdown.
+app.commandLine.appendSwitch('disable-gpu-process-crash-limit');
+
+// Closing the window only hides it (see createWindow). A quit started by the
+// system (SIGTERM, logout) must not be cancelled by that.
+app.on('before-quit', () => {
+  app.isQuiting = true;
+});
 
 // Must match the installed .desktop filename and be set before 'ready'. Electron
 // would otherwise infer a name from setName() above, and that inferred value is

@@ -222,6 +222,35 @@ JS
 echo "  set() calls: $OUT" | cut -c1-300
 [[ "$RC" == "0" ]]; check "session cookies are re-set with a long expiry; persistent and removed ones are left alone" $?
 
+# ---------------------------------------------------------------
+echo "TEST 8: the app shuts down cleanly on logout / power-off"
+# ---------------------------------------------------------------
+# On logout systemd sends SIGTERM to every process of the app at once. Two
+# things made that end in a crash (and possibly lost data) every time:
+#  - the close handler hid the window instead of closing it, which cancelled
+#    the quit Electron starts on SIGTERM, so the main process ignored it;
+#  - the GPU helper process died with everything else, Chromium failed to
+#    relaunch it and aborted ("GPU process isn't usable. Goodbye.").
+T8="$BASE/t8"; mkdir -p "$T8"; cd "$T8"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+CFG
+HOME="$T8/home" bash "$GEN" test.config >/dev/null 2>&1
+node - app/test-app/main.js <<'JS'
+const s = require('fs').readFileSync(process.argv[2], 'utf8');
+const m = s.match(/app\.on\('before-quit',[^]*?\n\}\);/);
+process.exit(m && /app\.isQuiting\s*=\s*true/.test(m[0]) ? 0 : 1);
+JS
+check "before-quit marks the app as quitting, so the hide-on-close handler lets the quit through" $?
+node -e "
+const s=require('fs').readFileSync('app/test-app/main.js','utf8');
+const i=s.indexOf(\"appendSwitch('disable-gpu-process-crash-limit')\");
+process.exit(i >= 0 && i < s.indexOf('whenReady') ? 0 : 1)
+" 2>/dev/null
+check "disable-gpu-process-crash-limit is set before whenReady()" $?
+
 echo ""
 echo "=============================="
 echo "PASSED: $PASS   FAILED: $FAIL"
