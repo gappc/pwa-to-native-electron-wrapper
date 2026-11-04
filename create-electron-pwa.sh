@@ -65,10 +65,8 @@ cd "app/$FOLDER_NAME"
 
 # ---------------- package.json ----------------
 
-# "allowScripts" opts electron out of npm's install-script blocking (npm >= 11).
-# Without it electron's postinstall never runs, so the binary is never
-# downloaded and the app cannot start. The key is deliberately unpinned so it
-# keeps applying as electron resolves to new patch releases.
+# electron >= 45 has no install script; its binary is fetched separately after
+# npm install (see the dependency step below).
 cat <<EOF > package.json
 {
   "name": "$FOLDER_NAME",
@@ -79,10 +77,7 @@ cat <<EOF > package.json
     "start": "electron . --no-sandbox"
   },
   "dependencies": {
-    "electron": "^40.0.0"
-  },
-  "allowScripts": {
-    "electron": true
+    "electron": "^45.0.0"
   }
 }
 EOF
@@ -243,7 +238,9 @@ if (!gotLock) {
   app.whenReady().then(() => {
     persistSessionCookies(session.defaultSession.cookies);
 
-    app.userAgentFallback = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    // A plain Chrome user agent with the Chromium version electron really ships.
+    const chromeMajor = process.versions.chrome.split('.')[0];
+    app.userAgentFallback = \`Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\${chromeMajor}.0.0.0 Safari/537.36\`;
 
     if (PROTOCOL_HANDLERS) {
       PROTOCOL_HANDLERS.split(' ').forEach(protocol => {
@@ -401,19 +398,23 @@ if [[ "$INSTALL_DEPENDENCIES_AFTER_CREATION" == "true" ]]; then
     echo "Installing dependencies..."
     npm install
 
-    # Electron's postinstall step can fail to unpack its download while still
-    # exiting 0, leaving node_modules/electron without the actual binary.
+    # electron >= 45 downloads its binary on first use through its node wrapper,
+    # but the .desktop entry runs dist/electron directly, so fetch it now.
+    node node_modules/electron/install.js
+
+    # The download can fail to unpack while still exiting 0, leaving
+    # node_modules/electron without the actual binary.
     if [[ ! -x "node_modules/electron/dist/electron" ]]; then
         ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version" 2>/dev/null || echo "<version>")"
         echo ""
         echo "Error: electron was installed but its binary is missing:"
         echo "  $APP_DIR/node_modules/electron/dist/electron"
         echo ""
-        echo "electron's postinstall either did not run or failed to unpack its archive."
-        echo "If npm reported 'allow-scripts', the install script was blocked; approve it with:"
-        echo "  cd app/$FOLDER_NAME && npm approve-scripts electron && npm install"
+        echo "electron's installer failed to download or unpack its archive."
+        echo "Retry the download with:"
+        echo "  cd app/$FOLDER_NAME && node node_modules/electron/install.js"
         echo ""
-        echo "Otherwise, extract the cached archive by hand:"
+        echo "Or extract the cached archive by hand:"
         echo "  cd app/$FOLDER_NAME/node_modules/electron"
         echo "  unzip -q ~/.cache/electron/*/electron-v$ELECTRON_VERSION-linux-x64.zip -d dist"
         echo "  printf 'electron' > path.txt"

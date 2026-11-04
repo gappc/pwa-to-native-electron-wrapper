@@ -31,13 +31,19 @@ make_stub_npm() { # make_stub_npm <bin-dir> <broken|healthy>
     cat > "$1/npm" <<STUB
 #!/usr/bin/env bash
 # Stub npm: fabricates an electron install without downloading anything.
-# "broken" reproduces the state electron's postinstall leaves behind when it
-# fails to unpack its archive but still exits 0.
+# Like electron >= 45, npm itself only installs the package; the binary is
+# fetched by node_modules/electron/install.js, which the generator must run.
+# "broken" reproduces an install.js that exits 0 without unpacking the binary.
 mkdir -p node_modules/electron/dist/locales
-echo '{"name":"electron","version":"28.3.3"}' > node_modules/electron/package.json
+echo '{"name":"electron","version":"45.2.2"}' > node_modules/electron/package.json
 if [[ "$2" == "healthy" ]]; then
-    echo "fake-binary" > node_modules/electron/dist/electron
-    chmod +x node_modules/electron/dist/electron
+    cat > node_modules/electron/install.js <<'JS'
+const fs = require('fs'), path = require('path');
+const bin = path.join(__dirname, 'dist', 'electron');
+fs.writeFileSync(bin, 'fake-binary'); fs.chmodSync(bin, 0o755);
+JS
+else
+    echo '' > node_modules/electron/install.js
 fi
 exit 0
 STUB
@@ -89,7 +95,7 @@ CFG
 OUT=$(HOME="$T3/home" PATH="$T3/bin:$PATH" bash "$GEN" test.config 2>&1); RC=$?
 [[ "$RC" != "0" ]]; check "exits non-zero (got $RC)" $?
 grep -q "binary is missing" <<<"$OUT"; check "reports the missing binary" $?
-grep -q "electron-v28.3.3-linux-x64.zip" <<<"$OUT"; check "names the real cached archive version" $?
+grep -q "electron-v45.2.2-linux-x64.zip" <<<"$OUT"; check "names the real cached archive version" $?
 ! grep -q "Done!" <<<"$OUT"; check "does NOT print 'Done!'" $?
 [[ ! -f "$T3/home/.local/share/applications/Test_App.desktop" ]]; check "no desktop shortcut installed" $?
 [[ ! -f "$T3/home/.config/autostart/Test_App.desktop" ]]; check "no autostart entry installed" $?
@@ -114,7 +120,16 @@ grep -q "Done!" <<<"$OUT"; check "prints 'Done!'" $?
 [[ -f "$T4/home/.config/autostart/Test_App.desktop" ]]; check "autostart entry installed" $?
 
 # ---------------------------------------------------------------
-echo "TEST 5: generated package.json opts electron out of npm install-script blocking"
+echo "TEST 4b: the electron binary is fetched explicitly after npm install"
+# ---------------------------------------------------------------
+# electron >= 45 no longer downloads its binary in a postinstall script but on
+# first use via its node wrapper. The .desktop file runs dist/electron directly,
+# so without an explicit download step the launcher would point at nothing.
+[[ -x "$T4/app/test-app/node_modules/electron/dist/electron" ]]
+check "dist/electron exists after generation" $?
+
+# ---------------------------------------------------------------
+echo "TEST 5: generated package.json uses the current electron major"
 # ---------------------------------------------------------------
 T5="$BASE/t5"; mkdir -p "$T5"; cd "$T5"
 cat > test.config <<'CFG'
@@ -124,13 +139,8 @@ FOLDER_NAME="test-app"
 CFG
 HOME="$T5/home" bash "$GEN" test.config >/dev/null 2>&1
 PKG="app/test-app/package.json"
-node -e "process.exit(require('./$PKG').allowScripts?.electron === true ? 0 : 1)" 2>/dev/null
-check "allowScripts.electron is true (npm >= 11 runs electron's postinstall)" $?
-# Unpinned, so it keeps applying as electron resolves to new patch releases.
-node -e "process.exit(Object.keys(require('./$PKG').allowScripts).every(k => !k.includes('@')) ? 0 : 1)" 2>/dev/null
-check "allowScripts key is unpinned (no pkg@version)" $?
-node -e "process.exit(require('./$PKG').dependencies.electron === '^40.0.0' ? 0 : 1)" 2>/dev/null
-check "electron dependency is ^40.0.0" $?
+node -e "process.exit(require('./$PKG').dependencies.electron === '^45.0.0' ? 0 : 1)" 2>/dev/null
+check "electron dependency is ^45.0.0" $?
 
 # ---------------------------------------------------------------
 echo "TEST 6: app identity matches the installed .desktop file (Unity launcher badges)"
@@ -250,6 +260,14 @@ const i=s.indexOf(\"appendSwitch('disable-gpu-process-crash-limit')\");
 process.exit(i >= 0 && i < s.indexOf('whenReady') ? 0 : 1)
 " 2>/dev/null
 check "disable-gpu-process-crash-limit is set before whenReady()" $?
+
+# ---------------------------------------------------------------
+echo "TEST 9: the user agent names the Chromium version electron really ships"
+# ---------------------------------------------------------------
+# A hardcoded, years-old Chrome version makes sites treat the app as an
+# outdated browser.
+! grep -q 'Chrome/120' app/test-app/main.js; check "no hardcoded Chrome/120" $?
+grep -q 'process.versions.chrome' app/test-app/main.js; check "user agent is built from process.versions.chrome" $?
 
 echo ""
 echo "=============================="
