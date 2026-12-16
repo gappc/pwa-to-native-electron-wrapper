@@ -22,6 +22,9 @@ show_help() {
     echo "  INSTALL_AS_DESKTOP_APP=\"true|false\""
     echo "  INSTALL_DEPENDENCIES_AFTER_CREATION=\"true|false\""
     echo "  PROTOCOL_HANDLERS=\"protocol1 protocol2\" (e.g. \"teams https\")"
+    echo "  DISABLE_WEBAUTHN=\"true|false\" (hide security-key sign-in; see README)"
+    echo "  TRAY_LINKS=\"Label=https://...; Other=https://...\" (extra tray entries)"
+    echo "  SAME_WINDOW_HOSTS=\"host1 host2\" (new windows to these hosts load in the main window)"
     exit 1
 }
 
@@ -85,9 +88,12 @@ EOF
 # ---------------- main.js ----------------
 
 cat <<EOF > main.js
-const { app, BrowserWindow, Tray, Menu, session } = require('electron');
+const { app, BrowserWindow, Tray, Menu, session, desktopCapturer, dialog } = require('electron');
 const path = require('path');
 const persistSessionCookies = require('./persist-session-cookies');
+const handleDisplayMedia = require('./display-media');
+const trayLinkItems = require('./tray-links');
+const makeWindowOpenHandler = require('./window-open');
 
 const APP_NAME = "$APP_NAME";
 const APP_URL = "$APP_URL";
@@ -137,6 +143,10 @@ function createWindow() {
   });
 
   mainWindow.setMenu(null);
+  mainWindow.webContents.setWindowOpenHandler(makeWindowOpenHandler(
+    () => mainWindow.webContents.getURL(),
+    url => mainWindow.loadURL(url)
+  ));
   
   const startUrl = getUrlFromArgs(process.argv) || APP_URL;
   mainWindow.loadURL(startUrl);
@@ -153,8 +163,12 @@ function createWindow() {
     }
   });
 
+  // START_MINIMIZED applies only to the start at login: the autostart entry
+  // passes --start-minimized, the app-menu entry does not. Otherwise a start
+  // from the app menu would also stay hidden in the tray.
   mainWindow.once('ready-to-show', () => {
-    if (START_MINIMIZED !== "true") {
+    const startHidden = START_MINIMIZED === "true" && process.argv.includes('--start-minimized');
+    if (!startHidden) {
       mainWindow.show();
     }
   });
@@ -172,6 +186,11 @@ function createTray() {
 
   const contextMenu = Menu.buildFromTemplate([
     { label: APP_NAME, click: () => mainWindow.show() },
+    ...trayLinkItems(url => {
+      mainWindow.loadURL(url);
+      mainWindow.show();
+      mainWindow.focus();
+    }),
     { type: 'separator' },
     {
       label: 'Quit',
@@ -237,6 +256,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     persistSessionCookies(session.defaultSession.cookies);
+    handleDisplayMedia({ session: session.defaultSession, desktopCapturer, dialog, getWindow: () => mainWindow });
 
     // A plain Chrome user agent with the Chromium version electron really ships.
     const chromeMajor = process.versions.chrome.split('.')[0];
@@ -302,10 +322,136 @@ module.exports = function persistSessionCookies(cookies) {
 };
 EOF
 
+# ---------------- window-open.js ----------------
+
+cat <<EOF > window-open.js
+const SAME_WINDOW_HOSTS = "${SAME_WINDOW_HOSTS:-}";
+EOF
+cat <<'EOF' >> window-open.js
+
+// Some sites open another part of themselves in a new tab. Personal Teams, for
+// example, opens an organization (teams.microsoft.com) that way. In Electron a
+// new tab becomes a second window with no tray or badge handling, so a new
+// window to one of SAME_WINDOW_HOSTS loads in the main window instead, as long
+// as its host differs from the current page's (switching between parts).
+// New windows to the same host (pop-outs) and to other hosts (sign-in pop-ups,
+// which talk back to their opener) stay windows.
+const hosts = SAME_WINDOW_HOSTS.split(/\s+/).filter(Boolean);
+
+function hostOf(url) {
+  try { return new URL(url).host; } catch { return ''; }
+}
+
+module.exports = function makeWindowOpenHandler(getCurrentUrl, loadInMainWindow) {
+  return ({ url }) => {
+    const target = hostOf(url);
+    const switchesPart = url.startsWith('https://') && hosts.includes(target)
+      && target !== hostOf(getCurrentUrl());
+    if (!switchesPart) return { action: 'allow' };
+    loadInMainWindow(url);
+    return { action: 'deny' };
+  };
+};
+EOF
+
+# ---------------- tray-links.js ----------------
+
+cat <<EOF > tray-links.js
+const TRAY_LINKS = "${TRAY_LINKS:-}";
+EOF
+cat <<'EOF' >> tray-links.js
+
+// Extra tray-menu entries that load a URL in the main window, configured as
+// TRAY_LINKS="Label=https://...; Other label=https://...". The window has no
+// address bar or back button, so this is the way to reach parts of a site the
+// site itself offers no link to (e.g. personal Teams from Teams for
+// organizations). Only https URLs are accepted.
+function parse(value) {
+  return value.split(';').map(entry => {
+    const i = entry.indexOf('=');
+    return i < 0 ? null : { label: entry.slice(0, i).trim(), url: entry.slice(i + 1).trim() };
+  }).filter(link => link && link.label && link.url.startsWith('https://'));
+}
+
+module.exports = function trayLinkItems(open) {
+  return parse(TRAY_LINKS).map(({ label, url }) => ({ label, click: () => open(url) }));
+};
+EOF
+
+# ---------------- display-media.js ----------------
+
+cat <<'EOF' > display-media.js
+// Screen sharing. Electron has no built-in screen picker: unless the app
+// registers a display-media request handler, every
+// navigator.mediaDevices.getDisplayMedia() call fails with "NotSupportedError",
+// so "Share screen" in Teams, Meet and similar apps does nothing.
+//
+// On Wayland, desktopCapturer.getSources() opens the desktop's own picker
+// (xdg-desktop-portal, PipeWire) and returns only the source the user chose, so
+// a single source is used as is. On X11 it returns every screen and window
+// without asking, so a small dialog lets the user pick one.
+// System audio is not offered: Electron supports loopback audio on Windows only.
+
+function pickSource(sources, dialog, win) {
+  if (sources.length <= 1) return Promise.resolve(sources[0]);
+  const buttons = sources.map(s => s.name).concat('Cancel');
+  const options = {
+    type: 'question',
+    title: 'Share screen',
+    message: 'What do you want to share?',
+    buttons,
+    cancelId: buttons.length - 1,
+    noLink: true
+  };
+  const shown = win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
+  return shown.then(({ response }) => sources[response]);
+}
+
+module.exports = function handleDisplayMedia({ session, desktopCapturer, dialog, getWindow }) {
+  session.setDisplayMediaRequestHandler((request, callback) => {
+    desktopCapturer.getSources({ types: ['screen', 'window'] })
+      .then(sources => pickSource(sources, dialog, getWindow()))
+      // callback() without an argument denies the request; callback({}) would
+      // throw "Video was requested, but no video stream was provided".
+      .then(source => source ? callback({ video: source }) : callback())
+      .catch(err => {
+        console.warn(`Screen sharing failed: ${err.message}`);
+        callback();
+      });
+  });
+};
+EOF
+
 # ---------------- preload.js ----------------
 
-cat <<'EOF' > preload.js
-// Empty preload (safe bridge placeholder)
+cat <<EOF > preload.js
+const DISABLE_WEBAUTHN = "${DISABLE_WEBAUTHN:-false}";
+EOF
+cat <<'EOF' >> preload.js
+const { contextBridge } = require('electron');
+
+// Security keys (WebAuthn). Electron on Linux has no dialog to ask for a
+// security key's PIN, and sign-ins that require it (Microsoft always does)
+// make navigator.credentials.get() hang forever: no prompt, no error, and the
+// page never offers another sign-in method. With DISABLE_WEBAUTHN the page
+// sees no WebAuthn support, and any request it makes anyway is rejected at once
+// as if the user had cancelled, so it falls back to OTP, an authenticator app
+// or a password. Runs in the page's own world, before its scripts.
+function disableWebAuthn() {
+  delete window.PublicKeyCredential;
+  const credentials = navigator.credentials;
+  if (!credentials) return;
+  for (const method of ['get', 'create']) {
+    const original = credentials[method].bind(credentials);
+    credentials[method] = (options) => options && options.publicKey
+      ? Promise.reject(new DOMException('Security keys are not supported in this app.', 'NotAllowedError'))
+      : original(options);
+  }
+}
+
+if (DISABLE_WEBAUTHN === 'true') {
+  contextBridge.executeInMainWorld({ func: disableWebAuthn });
+}
 EOF
 
 # ---------------- icon.png ----------------
@@ -343,6 +489,14 @@ Categories=Network;WebBrowser;
 $( [[ -n "$MIME_TYPES" ]] && echo "MimeType=$MIME_TYPES" )
 EOF
 
+# The autostart entry is the same, except that it asks for a hidden start when
+# START_MINIMIZED is set. It is installed under the same filename.
+if [[ "$START_MINIMIZED" == "true" ]]; then
+    sed 's| --no-sandbox %u$| --no-sandbox --start-minimized %u|' "$DESKTOP_FILE" > autostart.desktop
+else
+    cp "$DESKTOP_FILE" autostart.desktop
+fi
+
 # ---------------- README ----------------
 
 cat <<EOF > README.md
@@ -372,12 +526,22 @@ Optional (Autostart on login):
 
 \`\`\`bash
 mkdir -p ~/.config/autostart/
-cp "$DESKTOP_FILE" ~/.config/autostart/
+cp autostart.desktop ~/.config/autostart/"$DESKTOP_FILE"
 \`\`\`
 
 Optional (GNOME tray support, recommended for Ubuntu 24.10 and 25.10):
 To ensure the tray icon is visible in the top bar, you may need the AppIndicator extension:
 sudo apt install gnome-shell-extension-appindicator libayatana-appindicator3-1
+
+Screen sharing:
+Sharing a screen or window (e.g. "Share" in a Teams call) works. On Wayland the desktop's own picker opens (xdg-desktop-portal, needs PipeWire); on X11 a small dialog lists your screens and windows. System audio cannot be shared on Linux.
+
+Security keys (YubiKey etc.):
+Electron on Linux cannot ask for a security key's PIN, so sign-ins that need one (e.g. Microsoft) hang with no dialog. With DISABLE_WEBAUTHN="true" the app hides security-key sign-in, and the site offers other methods (OTP, authenticator app, password) instead.
+
+Tray links:
+If TRAY_LINKS is set, the tray menu has one entry per link that loads its URL in the app window, e.g. to switch between personal Teams and Teams for organizations.
+If SAME_WINDOW_HOSTS is set, a new window the site opens to one of these hosts loads in the app window instead, when it leads to a different host than the current page (e.g. personal Teams opening an organization).
 
 Optional (Deep Linking & Protocol Handlers):
 If PROTOCOL_HANDLERS was set, the app registers these protocols with the OS. For full system-wide interception of HTTPS links (like Teams or ClickUp links in Thunderbird), you can configure a smart router script. See the root project README for advanced routing setup.
@@ -390,6 +554,9 @@ Config:
 * START_MINIMIZED: ${START_MINIMIZED:-false}
 * INSTALL_AS_DESKTOP_APP: ${INSTALL_AS_DESKTOP_APP:-false}
 * PROTOCOL_HANDLERS: ${PROTOCOL_HANDLERS:-none}
+* DISABLE_WEBAUTHN: ${DISABLE_WEBAUTHN:-false}
+* TRAY_LINKS: ${TRAY_LINKS:-none}
+* SAME_WINDOW_HOSTS: ${SAME_WINDOW_HOSTS:-none}
 EOF
 
 # Dependencies are installed before the launcher entries so that a failed install
@@ -426,7 +593,7 @@ fi
 
 if [[ "$START_ON_LOGIN" == "true" ]]; then
     mkdir -p ~/.config/autostart/
-    cp "$DESKTOP_FILE" ~/.config/autostart/
+    cp autostart.desktop ~/.config/autostart/"$DESKTOP_FILE"
     echo "Autostart configured: the app will start automatically on login."
 fi
 

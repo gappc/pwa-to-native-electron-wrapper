@@ -7,6 +7,7 @@ A simple bash scripting tool to generate native Electron desktop wrappers for We
 - **Quick Generation**: Instantly scaffolds a complete Electron app configuration based on a single config file.
 - **System Tray Support**: Apps minimize to the system tray and support right-click context menus.
 - **Unread Notification Badges**: Monitors the web app's `<title>` for `(X)` notification counts (commonly used by WhatsApp, Slack, Discord) and automatically updates the Linux/system tray unread badge.
+- **Screen Sharing**: `getDisplayMedia()` works, so web apps like Teams can share a screen or window. On Wayland the desktop's own picker opens (xdg-desktop-portal, needs PipeWire); on X11 a small dialog lists the available screens and windows. System audio is not shared (Electron supports that on Windows only).
 - **Single-instance Lock**: Ensures only one running instance of the app, focusing the window if an attempt is made to open a second instance.
 - **Desktop Integration**: Automatically generates a Linux `.desktop` file for easy addition to your application launcher.
 
@@ -92,10 +93,13 @@ The project uses a simple bash-syntax configuration file.
 | `FOLDER_NAME` | **Yes** | The output subfolder name created within the `app/` directory. |
 | `ICON_FILE` | *No* | Path to a `.png` file used for the system tray, launcher icon, and window icon. Relative paths are resolved against the current working directory. |
 | `START_ON_LOGIN` | *No* | Set to `"true"` to automatically install the `.desktop` file to your `~/.config/autostart/` directory so the app launches silently on boot. |
-| `START_MINIMIZED` | *No* | Set to `"true"` to start the app minimized to the system tray. |
+| `START_MINIMIZED` | *No* | Set to `"true"` to start the app minimized to the system tray when it is started at login (the autostart entry passes `--start-minimized`). A start from the app menu always shows the window. |
 | `INSTALL_AS_DESKTOP_APP`| *No* | Set to `"true"` to automatically install the `.desktop` file to your `~/.local/share/applications/` directory so the app appears in your system app launcher. |
 | `INSTALL_DEPENDENCIES_AFTER_CREATION`| *No* | Set to `"true"` to automatically run `npm install` inside the generated application folder after creation. |
 | `PROTOCOL_HANDLERS` | *No* | Space-separated list of protocols (e.g. `teams https`). Registers the app as a handler and enables deep linking for these schemes. |
+| `DISABLE_WEBAUTHN` | *No* | Set to `"true"` to hide security-key (WebAuthn/FIDO2) sign-in from the site. Electron on Linux cannot ask for a security key's PIN, so sign-ins that require one (Microsoft always does) hang with no dialog and no way to pick another method. With this set, the site offers OTP, an authenticator app or a password instead. Set for Microsoft Teams. |
+| `TRAY_LINKS` | *No* | Extra tray-menu entries that load a URL in the app window, as `"Label=https://...; Other label=https://..."`. Only `https` URLs are accepted. The window has no address bar or back button, so this reaches parts of a site the site itself links no way back to. Microsoft Teams uses it to switch between personal Teams (`teams.live.com`) and Teams for organizations, which offers no way back to personal Teams. |
+| `SAME_WINDOW_HOSTS` | *No* | Space-separated hosts. When the site opens a new window to one of them and that host differs from the current page's, the URL loads in the app window instead of a second window (which would have no tray or badge handling). New windows to the same host (pop-outs) or to other hosts (sign-in pop-ups) stay windows. Microsoft Teams uses it because personal Teams opens an organization (`teams.microsoft.com`) in a new tab. |
 
 ### Examples
 
@@ -125,7 +129,7 @@ INSTALL_DEPENDENCIES_AFTER_CREATION="true"
 ```
 
 `test-create-electron-pwa.sh` covers config substitution into the generated
-`main.js`, the generated `package.json`, and the handling of a failed Electron
+`main.js`, the generated `package.json`, the screen-sharing source picker, the `DISABLE_WEBAUTHN` preload, the `TRAY_LINKS` entries, the `SAME_WINDOW_HOSTS` window-open rule, and the handling of a failed Electron
 install. Each case runs the generator against a throwaway directory and an
 isolated `HOME`, with `npm` stubbed out, so your `app/` folder and real
 desktop-entry and autostart directories are left alone and nothing is

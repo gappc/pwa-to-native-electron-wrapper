@@ -157,7 +157,7 @@ FOLDER_NAME="test-app"
 CFG
 HOME="$T6/home" bash "$GEN" test.config >/dev/null 2>&1
 
-DESKTOP_PATH=$(find app/test-app -maxdepth 1 -name '*.desktop' | head -1)
+DESKTOP_PATH=$(find app/test-app -maxdepth 1 -name '*.desktop' ! -name autostart.desktop | head -1)
 DESKTOP_NAME=$(basename "$DESKTOP_PATH" 2>/dev/null)
 DECLARED=$(grep -oP '(?<=app\.setDesktopName\(")[^"]+' app/test-app/main.js)
 WMCLASS=$(grep -oP '(?<=^StartupWMClass=).*' "$DESKTOP_PATH" 2>/dev/null)
@@ -268,6 +268,234 @@ echo "TEST 9: the user agent names the Chromium version electron really ships"
 # outdated browser.
 ! grep -q 'Chrome/120' app/test-app/main.js; check "no hardcoded Chrome/120" $?
 grep -q 'process.versions.chrome' app/test-app/main.js; check "user agent is built from process.versions.chrome" $?
+
+# ---------------------------------------------------------------
+echo "TEST 10: screen sharing (getDisplayMedia) is handled"
+# ---------------------------------------------------------------
+# Without a display-media request handler Electron rejects every
+# navigator.mediaDevices.getDisplayMedia() call with "NotSupportedError", so
+# "Share screen" in Teams did nothing. A denial must call callback() with no
+# argument: Electron throws on callback({}) when video was requested. The generated module is run in plain node
+# against a fake session, desktopCapturer and dialog, so electron is not needed.
+MOD="$PWD/app/test-app/display-media.js"
+[[ -f "$MOD" ]]; check "display-media.js is generated" $?
+grep -q "require('./display-media')" app/test-app/main.js
+check "main.js loads display-media.js" $?
+
+OUT=$(node - "$MOD" <<'JS' 2>&1
+const setup = require(process.argv[2]);
+async function run(sources, pick) {
+  let handler, dialogButtons = null;
+  const session = { setDisplayMediaRequestHandler: (h) => { handler = h; } };
+  const desktopCapturer = { getSources: async () => sources };
+  const dialog = { showMessageBox: async (win, o) => { dialogButtons = o.buttons; return { response: pick(o.buttons) }; } };
+  setup({ session, desktopCapturer, dialog, getWindow: () => ({}) });
+  const result = await new Promise(resolve => handler({ frame: {} }, resolve));
+  return { result, dialogButtons };
+}
+(async () => {
+  const s1 = { id: 'screen:1', name: 'Entire screen' };
+  const w1 = { id: 'window:2', name: 'Editor' };
+  const ok = [];
+  // Wayland: the portal already asked the user; its one source is used as is.
+  let r = await run([s1], () => 0);
+  ok.push(r.result.video === s1 && r.dialogButtons === null);
+  // Portal cancelled: no source, request is denied.
+  r = await run([], () => 0);
+  ok.push(r.result === undefined);
+  // X11: several sources, the user picks the second one.
+  r = await run([s1, w1], () => 1);
+  ok.push(r.result.video === w1 && r.dialogButtons.includes('Editor'));
+  // X11: the user cancels the picker.
+  r = await run([s1, w1], (b) => b.length - 1);
+  ok.push(r.result === undefined);
+  // getSources fails: denied, no throw.
+  const failing = await new Promise(resolve => {
+    setup({ session: { setDisplayMediaRequestHandler: (h) => h({}, resolve) },
+            desktopCapturer: { getSources: async () => { throw new Error('x'); } },
+            dialog: {}, getWindow: () => null });
+  });
+  ok.push(failing === undefined);
+  console.log(JSON.stringify(ok));
+  process.exit(ok.every(Boolean) ? 0 : 1);
+})();
+JS
+); RC=$?
+echo "  cases: $OUT" | cut -c1-300
+[[ "$RC" == "0" ]]; check "a single (portal) source is used directly, several open a picker, cancel and errors deny" $?
+
+# ---------------------------------------------------------------
+echo "TEST 11: DISABLE_WEBAUTHN makes security-key requests fail fast"
+# ---------------------------------------------------------------
+# Electron on Linux cannot ask for a security key's PIN. Microsoft sign-in
+# requires it, so navigator.credentials.get() hung forever with no dialog and
+# no way to pick another sign-in method. With DISABLE_WEBAUTHN="true" the
+# preload hides PublicKeyCredential and rejects publicKey requests at once.
+# The preload is run in a vm context with a fake electron, so the function
+# handed to executeInMainWorld is also checked to survive serialization.
+run_preload() { # run_preload <preload.js>
+node - "$1" <<'JS'
+const fs = require('fs'), vm = require('vm'), Module = require('module');
+let mainWorldCalls = 0;
+const ctx = vm.createContext({ DOMException, Promise, Object, console });
+ctx.window = ctx;
+ctx.PublicKeyCredential = function PublicKeyCredential() {};
+const seen = [];
+ctx.navigator = { credentials: {
+  get: (o) => { seen.push('get'); return Promise.resolve('pw-cred'); },
+  create: (o) => { seen.push('create'); return Promise.resolve('pw-cred'); } } };
+const electron = { contextBridge: { executeInMainWorld: ({ func, args = [] }) => {
+  mainWorldCalls++;
+  vm.runInContext('(' + func.toString() + ')', ctx)(...args);   // serialized like Electron does
+} } };
+const origLoad = Module._load;
+Module._load = (req, ...rest) => req === 'electron' ? electron : origLoad(req, ...rest);
+require(process.argv[2]);
+(async () => {
+  const r = {};
+  r.mainWorldCalls = mainWorldCalls;
+  r.pkc = vm.runInContext('typeof window.PublicKeyCredential', ctx);
+  const settle = p => p.then(v => 'ok:' + v, e => 'err:' + e.name);
+  r.getPk = await settle(ctx.navigator.credentials.get({ publicKey: {} }));
+  r.createPk = await settle(ctx.navigator.credentials.create({ publicKey: {} }));
+  r.getPw = await settle(ctx.navigator.credentials.get({ password: true }));
+  r.seen = seen.join(',');
+  console.log(JSON.stringify(r));
+})();
+JS
+}
+for V in true unset; do
+  T11="$BASE/t11-$V"; mkdir -p "$T11"; cd "$T11"
+  { echo 'APP_NAME="Test App"'; echo 'APP_URL="https://example.com/"'; echo 'FOLDER_NAME="test-app"'
+    [[ "$V" == "true" ]] && echo 'DISABLE_WEBAUTHN="true"'; } > test.config
+  HOME="$T11/home" bash "$GEN" test.config >/dev/null 2>&1
+  OUT=$(run_preload "$T11/app/test-app/preload.js" 2>&1)
+  echo "  DISABLE_WEBAUTHN=$V: $OUT" | cut -c1-300
+  if [[ "$V" == "true" ]]; then
+    [[ "$OUT" == '{"mainWorldCalls":1,"pkc":"undefined","getPk":"err:NotAllowedError","createPk":"err:NotAllowedError","getPw":"ok:pw-cred","seen":"get"}' ]]
+    check "PublicKeyCredential is hidden, publicKey get/create reject with NotAllowedError, other credentials pass through" $?
+  else
+    [[ "$OUT" == '{"mainWorldCalls":0,"pkc":"function","getPk":"ok:pw-cred","createPk":"ok:pw-cred","getPw":"ok:pw-cred","seen":"get,create,get"}' ]]
+    check "without DISABLE_WEBAUTHN the page's WebAuthn is left alone" $?
+  fi
+done
+
+# ---------------------------------------------------------------
+echo "TEST 12: START_MINIMIZED hides the window only when started by autostart"
+# ---------------------------------------------------------------
+# The autostart entry and the app-menu entry used the same Exec line, so with
+# START_MINIMIZED="true" a start from the app menu also stayed hidden in the
+# tray. Only the autostart entry may pass --start-minimized.
+T12="$BASE/t12"; mkdir -p "$T12"; cd "$T12"
+make_stub_npm "$T12/bin" healthy
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+START_ON_LOGIN="true"
+START_MINIMIZED="true"
+INSTALL_AS_DESKTOP_APP="true"
+INSTALL_DEPENDENCIES_AFTER_CREATION="true"
+CFG
+HOME="$T12/home" PATH="$T12/bin:$PATH" bash "$GEN" test.config >/dev/null 2>&1
+AUTO_EXEC=$(grep '^Exec=' "$T12/home/.config/autostart/Test_App.desktop" 2>/dev/null)
+MENU_EXEC=$(grep '^Exec=' "$T12/home/.local/share/applications/Test_App.desktop" 2>/dev/null)
+echo "  autostart: ${AUTO_EXEC##*/}"
+echo "  app menu:  ${MENU_EXEC##*/}"
+[[ "$AUTO_EXEC" == *" --start-minimized "* ]]; check "autostart entry passes --start-minimized" $?
+[[ -n "$MENU_EXEC" && "$MENU_EXEC" != *"--start-minimized"* ]]; check "app-menu entry does not" $?
+# The window is shown unless START_MINIMIZED is set AND the flag was passed.
+node - app/test-app/main.js <<'JS'
+const s = require('fs').readFileSync(process.argv[2], 'utf8');
+const m = s.match(/once\('ready-to-show',[^]*?\n  \}\);/);
+process.exit(m && m[0].includes("process.argv.includes('--start-minimized')") ? 0 : 1);
+JS
+check "main.js only stays hidden when started with --start-minimized" $?
+
+# Without START_MINIMIZED the autostart entry is the plain one.
+T12b="$BASE/t12b"; mkdir -p "$T12b"; cd "$T12b"
+make_stub_npm "$T12b/bin" healthy
+grep -v START_MINIMIZED "$T12/test.config" > test.config
+HOME="$T12b/home" PATH="$T12b/bin:$PATH" bash "$GEN" test.config >/dev/null 2>&1
+! grep -q -- '--start-minimized' "$T12b/home/.config/autostart/Test_App.desktop" 2>/dev/null \
+  && [[ -f "$T12b/home/.config/autostart/Test_App.desktop" ]]
+check "without START_MINIMIZED autostart does not pass the flag" $?
+
+# ---------------------------------------------------------------
+echo "TEST 13: TRAY_LINKS adds tray entries that load a URL in the main window"
+# ---------------------------------------------------------------
+# Teams for organizations offers no way back to personal Teams, and the window
+# has no address bar or back button. Tray entries make both directions work.
+T13="$BASE/t13"; mkdir -p "$T13"; cd "$T13"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+TRAY_LINKS="Personal=https://teams.live.com/v2/; Organizations = https://teams.cloud.microsoft/ ;Bad=http://insecure.example/;=https://nolabel.example/"
+CFG
+HOME="$T13/home" bash "$GEN" test.config >/dev/null 2>&1
+grep -q "require('./tray-links')" app/test-app/main.js; check "main.js loads tray-links.js" $?
+OUT=$(node - "$T13/app/test-app/tray-links.js" <<'JS' 2>&1
+const trayLinkItems = require(process.argv[2]);
+const opened = [];
+const items = trayLinkItems(url => opened.push(url));
+items.forEach(i => i.click());
+console.log(JSON.stringify({ labels: items.map(i => i.label), opened }));
+JS
+)
+echo "  $OUT"
+[[ "$OUT" == '{"labels":["Personal","Organizations"],"opened":["https://teams.live.com/v2/","https://teams.cloud.microsoft/"]}' ]]
+check "entries are parsed and trimmed; non-https and unlabelled ones are dropped" $?
+
+T13b="$BASE/t13b"; mkdir -p "$T13b"; cd "$T13b"
+printf 'APP_NAME="Test App"\nAPP_URL="https://example.com/"\nFOLDER_NAME="test-app"\n' > test.config
+HOME="$T13b/home" bash "$GEN" test.config >/dev/null 2>&1
+OUT=$(node -e "console.log(require('$T13b/app/test-app/tray-links.js')(() => {}).length)" 2>&1)
+[[ "$OUT" == "0" ]]; check "without TRAY_LINKS there are no extra entries (got $OUT)" $?
+
+# ---------------------------------------------------------------
+echo "TEST 14: SAME_WINDOW_HOSTS loads cross-host new windows in the main window"
+# ---------------------------------------------------------------
+# Personal Teams opens an organization (teams.microsoft.com) in a new tab. In
+# Electron that became a second window with no tray or badge handling.
+# Same-host pop-ups and sign-in pop-ups must stay real windows.
+T14="$BASE/t14"; mkdir -p "$T14"; cd "$T14"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+SAME_WINDOW_HOSTS="teams.live.com  teams.microsoft.com teams.cloud.microsoft"
+CFG
+HOME="$T14/home" bash "$GEN" test.config >/dev/null 2>&1
+grep -q "require('./window-open')" app/test-app/main.js; check "main.js loads window-open.js" $?
+grep -q "setWindowOpenHandler" app/test-app/main.js; check "main.js registers a window-open handler" $?
+OUT=$(node - "$T14/app/test-app/window-open.js" <<'JS' 2>&1
+const makeHandler = require(process.argv[2]);
+let current = 'https://teams.live.com/v2/';
+const loaded = [];
+const handler = makeHandler(() => current, url => loaded.push(url));
+const r = {};
+r.switchToOrg = handler({ url: 'https://teams.microsoft.com/?tenantId=x' }).action;
+current = 'https://teams.cloud.microsoft/v2/';
+r.backToPersonal = handler({ url: 'https://teams.live.com/v2/' }).action;
+r.sameHostPopout = handler({ url: 'https://teams.cloud.microsoft/popout' }).action;
+r.loginPopup = handler({ url: 'https://login.microsoftonline.com/x' }).action;
+r.notHttps = handler({ url: 'http://teams.microsoft.com/' }).action;
+r.loaded = loaded;
+console.log(JSON.stringify(r));
+JS
+)
+echo "  $OUT"
+[[ "$OUT" == '{"switchToOrg":"deny","backToPersonal":"deny","sameHostPopout":"allow","loginPopup":"allow","notHttps":"allow","loaded":["https://teams.microsoft.com/?tenantId=x","https://teams.live.com/v2/"]}' ]]
+check "cross-host switches load in the main window; same-host, sign-in and non-https pop-ups stay windows" $?
+
+T14b="$BASE/t14b"; mkdir -p "$T14b"; cd "$T14b"
+printf 'APP_NAME="Test App"\nAPP_URL="https://example.com/"\nFOLDER_NAME="test-app"\n' > test.config
+HOME="$T14b/home" bash "$GEN" test.config >/dev/null 2>&1
+OUT=$(node -e "
+const h = require('$T14b/app/test-app/window-open.js')(() => 'https://example.com/', () => { throw 1; });
+console.log(h({ url: 'https://other.example/' }).action)" 2>&1)
+[[ "$OUT" == "allow" ]]; check "without SAME_WINDOW_HOSTS every pop-up stays a window (got $OUT)" $?
 
 echo ""
 echo "=============================="
