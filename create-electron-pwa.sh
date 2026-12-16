@@ -25,6 +25,7 @@ show_help() {
     echo "  DISABLE_WEBAUTHN=\"true|false\" (hide security-key sign-in; see README)"
     echo "  TRAY_LINKS=\"Label=https://...; Other=https://...\" (extra tray entries)"
     echo "  SAME_WINDOW_HOSTS=\"host1 host2\" (new windows to these hosts load in the main window)"
+    echo "  TABS=\"Label=https://... extra.host; Other=https://...\" (sites side by side in tabs)"
     exit 1
 }
 
@@ -94,11 +95,27 @@ const persistSessionCookies = require('./persist-session-cookies');
 const handleDisplayMedia = require('./display-media');
 const trayLinkItems = require('./tray-links');
 const makeWindowOpenHandler = require('./window-open');
+const { configuredTabs, createTabs, tabSessions } = require('./tabs');
 
 const APP_NAME = "$APP_NAME";
 const APP_URL = "$APP_URL";
 const START_MINIMIZED = "${START_MINIMIZED:-false}";
 const PROTOCOL_HANDLERS = "${PROTOCOL_HANDLERS:-}";
+const TABS = configuredTabs();
+let mainWindow = null;
+let tray = null;
+let tabs = null;
+
+// Loads url in the app: in the tab that owns it when TABS is set.
+function loadInApp(url) {
+  if (tabs) tabs.load(url);
+  else mainWindow.loadURL(url);
+}
+
+function showUnread(unreadCount) {
+  if (tray) tray.setToolTip(unreadCount > 0 ? \`${APP_NAME} (\${unreadCount} unread)\` : APP_NAME);
+  if (app.setBadgeCount) app.setBadgeCount(unreadCount);
+}
 
 function getUrlFromArgs(args) {
   return args.find(arg => {
@@ -123,7 +140,7 @@ function handleUrl(url) {
        }
      } catch (e) {}
 
-     mainWindow.loadURL(url);
+     loadInApp(url);
      if (mainWindow.isMinimized()) mainWindow.restore();
      mainWindow.show();
      mainWindow.focus();
@@ -137,31 +154,40 @@ function createWindow() {
     show: false,
     icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
+    backgroundColor: '#1f1f1f',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js')
+      // With tabs the window's own page is the tab bar; the sites run in views.
+      preload: path.join(__dirname, TABS.length ? 'tabbar-preload.js' : 'preload.js')
     }
   });
 
   mainWindow.setMenu(null);
-  mainWindow.webContents.setWindowOpenHandler(makeWindowOpenHandler(
-    () => mainWindow.webContents.getURL(),
-    url => mainWindow.loadURL(url)
-  ));
-  
-  const startUrl = getUrlFromArgs(process.argv) || APP_URL;
-  mainWindow.loadURL(startUrl);
 
-  mainWindow.on('page-title-updated', (event, title) => {
-    const match = title.match(/^\((\d+)\)/);
-    if (match) {
-      const unreadCount = parseInt(match[1], 10);
-      if (tray) tray.setToolTip(\`${APP_NAME} (\${unreadCount} unread)\`);
-      if (app.setBadgeCount) app.setBadgeCount(unreadCount);
-    } else {
-      if (tray) tray.setToolTip(APP_NAME);
-      if (app.setBadgeCount) app.setBadgeCount(0);
-    }
-  });
+  if (TABS.length) {
+    mainWindow.loadFile(path.join(__dirname, 'tabbar.html'));
+    tabs = createTabs(mainWindow, {
+      tabs: TABS,
+      preload: path.join(__dirname, 'preload.js'),
+      startUrl: getUrlFromArgs(process.argv),
+      onChange: ({ unread, title }) => {
+        if (title) mainWindow.setTitle(title);
+        showUnread(unread);
+      }
+    });
+  } else {
+    mainWindow.webContents.setWindowOpenHandler(makeWindowOpenHandler(
+      () => mainWindow.webContents.getURL(),
+      url => mainWindow.loadURL(url)
+    ));
+
+    const startUrl = getUrlFromArgs(process.argv) || APP_URL;
+    mainWindow.loadURL(startUrl);
+
+    mainWindow.on('page-title-updated', (event, title) => {
+      const match = title.match(/^\((\d+)\)/);
+      showUnread(match ? parseInt(match[1], 10) : 0);
+    });
+  }
 
   // START_MINIMIZED applies only to the start at login: the autostart entry
   // passes --start-minimized, the app-menu entry does not. Otherwise a start
@@ -187,7 +213,7 @@ function createTray() {
   const contextMenu = Menu.buildFromTemplate([
     { label: APP_NAME, click: () => mainWindow.show() },
     ...trayLinkItems(url => {
-      mainWindow.loadURL(url);
+      loadInApp(url);
       mainWindow.show();
       mainWindow.focus();
     }),
@@ -255,8 +281,12 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
-    persistSessionCookies(session.defaultSession.cookies);
-    handleDisplayMedia({ session: session.defaultSession, desktopCapturer, dialog, getWindow: () => mainWindow });
+    // Every session a page runs in: one per tab, or the default one.
+    const sessions = TABS.length ? tabSessions(TABS) : [session.defaultSession];
+    for (const s of sessions) {
+      persistSessionCookies(s.cookies);
+      handleDisplayMedia({ session: s, desktopCapturer, dialog, getWindow: () => mainWindow });
+    }
 
     // A plain Chrome user agent with the Chromium version electron really ships.
     const chromeMajor = process.versions.chrome.split('.')[0];
@@ -320,6 +350,227 @@ module.exports = function persistSessionCookies(cookies) {
       .catch(err => console.warn(`Could not persist cookie ${cookie.name}: ${err.message}`));
   });
 };
+EOF
+
+# ---------------- tabs.js ----------------
+
+cat <<EOF > tabs.js
+const TABS = "${TABS:-}";
+EOF
+cat <<'EOF' >> tabs.js
+
+// Tabs: several sites side by side in one window, each in its own view that
+// keeps running in the background (notifications, presence). Configured as
+// TABS="Label=https://start.url/ extra.host other.host; Label=https://...".
+// A tab owns the host of its URL plus the extra hosts. The first tab uses the
+// default session, so an existing sign-in stays; every other tab gets its own
+// persistent session, so the sign-ins of the tabs never mix.
+// Without TABS the app shows a single page as before.
+
+const BAR_HEIGHT = 34;
+
+function slug(label) {
+  return label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'tab';
+}
+
+function parseTabs(value) {
+  const tabs = [];
+  for (const entry of value.split(';')) {
+    const i = entry.indexOf('=');
+    if (i < 0) continue;
+    const label = entry.slice(0, i).trim();
+    const [url, ...extraHosts] = entry.slice(i + 1).trim().split(/\s+/);
+    let parsed;
+    try { parsed = new URL(url); } catch { continue; }
+    if (!label || !/^https?:$/.test(parsed.protocol)) continue;
+    tabs.push({
+      label,
+      url,
+      protocol: parsed.protocol,
+      hosts: [parsed.host, ...extraHosts],
+      partition: tabs.length === 0 ? null : `persist:tab-${slug(label)}`
+    });
+  }
+  return tabs;
+}
+
+function configuredTabs() {
+  return parseTabs(TABS);
+}
+
+// Index of the tab that owns url, or -1.
+function tabIndexForUrl(tabs, url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return -1; }
+  return tabs.findIndex(t => t.protocol === parsed.protocol && t.hosts.includes(parsed.host));
+}
+
+function unreadFromTitle(title) {
+  const match = /^\((\d+)\)/.exec(title || '');
+  return match ? parseInt(match[1], 10) : 0;
+}
+
+// Fills win (a BrowserWindow showing tabbar.html) with one view per tab.
+// onChange({ unread, title }) reports the total unread count and the title of
+// the active tab. Returns { load(url), sessions }.
+function createTabs(win, { tabs, preload, startUrl, onChange }) {
+  const { WebContentsView, ipcMain, session } = require('electron');
+  const sessionOf = t => t.partition ? session.fromPartition(t.partition) : session.defaultSession;
+  const titles = tabs.map(t => t.label);
+  let active = 0;
+
+  const views = tabs.map((tab, index) => {
+    const view = new WebContentsView({
+      webPreferences: { preload, partition: tab.partition || undefined, backgroundThrottling: false }
+    });
+    view.setBackgroundColor('#1f1f1f');
+    view.webContents.on('page-title-updated', (event, title) => {
+      titles[index] = title;
+      update();
+    });
+    // A new window to a page another tab owns opens in that tab. Everything
+    // else (sign-in pop-ups, pop-outs) stays a window, in this tab's session.
+    view.webContents.setWindowOpenHandler(({ url }) => {
+      const target = tabIndexForUrl(tabs, url);
+      if (target < 0 || target === index) return { action: 'allow' };
+      select(target);
+      views[target].webContents.loadURL(url);
+      return { action: 'deny' };
+    });
+    win.contentView.addChildView(view);
+    view.webContents.loadURL(tab.url);
+    return view;
+  });
+
+  function layout() {
+    const { width, height } = win.getContentBounds();
+    for (const view of views) {
+      view.setBounds({ x: 0, y: BAR_HEIGHT, width, height: Math.max(0, height - BAR_HEIGHT) });
+    }
+  }
+
+  function update() {
+    const unread = titles.map(unreadFromTitle);
+    win.webContents.send('tabs:state', {
+      active,
+      tabs: tabs.map((t, i) => ({ label: t.label, unread: unread[i] }))
+    });
+    onChange({ unread: unread.reduce((a, b) => a + b, 0), title: titles[active] });
+  }
+
+  function select(index) {
+    active = index;
+    views.forEach((view, i) => view.setVisible(i === index));
+    views[index].webContents.focus();
+    update();
+  }
+
+  function load(url) {
+    const index = tabIndexForUrl(tabs, url);
+    const target = index < 0 ? active : index;
+    select(target);
+    views[target].webContents.loadURL(url);
+  }
+
+  ipcMain.on('tabs:ready', event => {
+    if (event.sender === win.webContents) update();
+  });
+  ipcMain.on('tabs:select', (event, index) => {
+    if (event.sender === win.webContents && Number.isInteger(index) && index >= 0 && index < views.length) {
+      select(index);
+    }
+  });
+
+  win.on('resize', layout);
+  win.on('show', layout);
+  win.on('focus', () => views[active].webContents.focus());
+  // The window's own page is the tab bar; the title comes from the active tab.
+  win.on('page-title-updated', event => event.preventDefault());
+
+  layout();
+  select(0);
+  if (startUrl) load(startUrl);
+
+  return { load, views };
+}
+
+// The sessions the tabs use, so handlers can be set before any tab loads.
+function tabSessions(tabs) {
+  const { session } = require('electron');
+  const all = tabs.map(t => t.partition ? session.fromPartition(t.partition) : session.defaultSession);
+  return [...new Set(all)];
+}
+
+module.exports = { configuredTabs, parseTabs, tabIndexForUrl, unreadFromTitle, createTabs, tabSessions, BAR_HEIGHT };
+EOF
+
+cat <<'EOF' > tabbar-preload.js
+// Bridge between the tab bar page and the main process.
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('tabs', {
+  onState: callback => ipcRenderer.on('tabs:state', (event, state) => callback(state)),
+  select: index => ipcRenderer.send('tabs:select', index),
+  ready: () => ipcRenderer.send('tabs:ready')
+});
+EOF
+
+cat <<'EOF' > tabbar.html
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>Tabs</title>
+<style>
+  :root { --bg: #141414; --fg: #adadad; --fg-active: #ffffff; --hover: #262626; --accent: #7f85f5; --badge: #c4314b; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #ebebeb; --fg: #616161; --fg-active: #242424; --hover: #dcdcdc; --accent: #5b5fc7; }
+  }
+  html, body { margin: 0; height: 34px; overflow: hidden; background: var(--bg); }
+  body { font: 13px system-ui, sans-serif; user-select: none; }
+  nav { display: flex; height: 100%; padding: 0 8px; gap: 2px; }
+  button {
+    display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 14px;
+    border: 0; border-bottom: 2px solid transparent; background: none;
+    color: var(--fg); font: inherit; cursor: pointer;
+  }
+  button:hover { background: var(--hover); }
+  button[aria-selected="true"] { color: var(--fg-active); border-bottom-color: var(--accent); font-weight: 600; }
+  .badge {
+    min-width: 16px; padding: 0 5px; border-radius: 8px; box-sizing: border-box;
+    background: var(--badge); color: #fff; font-size: 11px; font-weight: 600; line-height: 16px; text-align: center;
+  }
+</style>
+</head>
+<body>
+<nav id="tabs" role="tablist"></nav>
+<script src="tabbar.js"></script>
+</body>
+</html>
+EOF
+
+cat <<'EOF' > tabbar.js
+const nav = document.getElementById('tabs');
+
+window.tabs.onState(({ active, tabs }) => {
+  nav.replaceChildren(...tabs.map((tab, index) => {
+    const button = document.createElement('button');
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-selected', String(index === active));
+    button.append(tab.label);
+    if (tab.unread > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = tab.unread > 99 ? '99+' : String(tab.unread);
+      button.append(badge);
+    }
+    button.addEventListener('click', () => window.tabs.select(index));
+    return button;
+  }));
+});
+
+window.tabs.ready();
 EOF
 
 # ---------------- window-open.js ----------------
@@ -541,6 +792,7 @@ Electron on Linux cannot ask for a security key's PIN, so sign-ins that need one
 
 Tray links:
 If TRAY_LINKS is set, the tray menu has one entry per link that loads its URL in the app window, e.g. to switch between personal Teams and Teams for organizations.
+If TABS is set, the window shows a tab bar with one tab per site. All tabs keep running in the background (notifications, presence); each has its own sign-in. The app badge shows the sum of all tabs' unread counts.
 If SAME_WINDOW_HOSTS is set, a new window the site opens to one of these hosts loads in the app window instead, when it leads to a different host than the current page (e.g. personal Teams opening an organization).
 
 Optional (Deep Linking & Protocol Handlers):
@@ -557,6 +809,7 @@ Config:
 * DISABLE_WEBAUTHN: ${DISABLE_WEBAUTHN:-false}
 * TRAY_LINKS: ${TRAY_LINKS:-none}
 * SAME_WINDOW_HOSTS: ${SAME_WINDOW_HOSTS:-none}
+* TABS: ${TABS:-none}
 EOF
 
 # Dependencies are installed before the launcher entries so that a failed install

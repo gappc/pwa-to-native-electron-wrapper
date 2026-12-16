@@ -497,6 +497,53 @@ const h = require('$T14b/app/test-app/window-open.js')(() => 'https://example.co
 console.log(h({ url: 'https://other.example/' }).action)" 2>&1)
 [[ "$OUT" == "allow" ]]; check "without SAME_WINDOW_HOSTS every pop-up stays a window (got $OUT)" $?
 
+# ---------------------------------------------------------------
+echo "TEST 15: TABS runs several sites side by side in one window"
+# ---------------------------------------------------------------
+# Personal Teams and Teams for organizations cannot be open at once in one
+# page. TABS gives each its own view (and session), with a tab bar on top.
+T15="$BASE/t15"; mkdir -p "$T15"; cd "$T15"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+TABS="Organizations=https://teams.cloud.microsoft/  teams.microsoft.com ; Personal=https://teams.live.com/v2/;Broken=notaurl;=https://nolabel.example/"
+CFG
+HOME="$T15/home" bash "$GEN" test.config >/dev/null 2>&1
+for f in tabs.js tabbar.html tabbar.js tabbar-preload.js; do
+  [[ -f "app/test-app/$f" ]]; check "$f is generated" $?
+done
+grep -q "require('./tabs')" app/test-app/main.js; check "main.js loads tabs.js" $?
+# mainWindow and tray were implicit globals. With tabs, the unread count is
+# shown before the tray exists, and reading an undeclared tray threw a
+# ReferenceError that aborted the window setup.
+grep -q '^let mainWindow = null;' app/test-app/main.js && grep -q '^let tray = null;' app/test-app/main.js
+check "main.js declares mainWindow and tray" $?
+OUT=$(node - "$T15/app/test-app/tabs.js" <<'JS' 2>&1
+const t = require(process.argv[2]);
+const tabs = t.configuredTabs();
+const r = {};
+r.tabs = tabs.map(x => [x.label, x.url, x.hosts.join(' '), x.partition]);
+r.org = t.tabIndexForUrl(tabs, 'https://teams.microsoft.com/?tenantId=x');
+r.org2 = t.tabIndexForUrl(tabs, 'https://teams.cloud.microsoft/v2/');
+r.personal = t.tabIndexForUrl(tabs, 'https://teams.live.com/v2/');
+r.login = t.tabIndexForUrl(tabs, 'https://login.microsoftonline.com/x');
+r.httpDowngrade = t.tabIndexForUrl(tabs, 'http://teams.live.com/');
+r.garbage = t.tabIndexForUrl(tabs, 'not a url');
+r.unread = [t.unreadFromTitle('(12) Chat | Microsoft Teams'), t.unreadFromTitle('Chat | Microsoft Teams'), t.unreadFromTitle('')];
+console.log(JSON.stringify(r));
+JS
+)
+echo "  $OUT" | cut -c1-400
+[[ "$OUT" == '{"tabs":[["Organizations","https://teams.cloud.microsoft/","teams.cloud.microsoft teams.microsoft.com",null],["Personal","https://teams.live.com/v2/","teams.live.com","persist:tab-personal"]],"org":0,"org2":0,"personal":1,"login":-1,"httpDowngrade":-1,"garbage":-1,"unread":[12,0,0]}' ]]
+check "tabs are parsed (bad entries dropped), the first keeps the default session, URLs map to their tab" $?
+
+T15b="$BASE/t15b"; mkdir -p "$T15b"; cd "$T15b"
+printf 'APP_NAME="Test App"\nAPP_URL="https://example.com/"\nFOLDER_NAME="test-app"\n' > test.config
+HOME="$T15b/home" bash "$GEN" test.config >/dev/null 2>&1
+OUT=$(node -e "console.log(require('$T15b/app/test-app/tabs.js').configuredTabs().length)" 2>&1)
+[[ "$OUT" == "0" ]]; check "without TABS the app keeps its single page (got $OUT)" $?
+
 echo ""
 echo "=============================="
 echo "PASSED: $PASS   FAILED: $FAIL"
