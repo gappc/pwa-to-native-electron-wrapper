@@ -26,6 +26,7 @@ show_help() {
     echo "  TRAY_LINKS=\"Label=https://...; Other=https://...\" (extra tray entries)"
     echo "  SAME_WINDOW_HOSTS=\"host1 host2\" (new windows to these hosts load in the main window)"
     echo "  TABS=\"Label=https://... extra.host; Other=https://...\" (sites side by side in tabs)"
+    echo "  APP_LOG=\"true|false\" (log starts, window state, load and sign-in problems; see README)"
     exit 1
 }
 
@@ -96,6 +97,7 @@ const handleDisplayMedia = require('./display-media');
 const trayLinkItems = require('./tray-links');
 const makeWindowOpenHandler = require('./window-open');
 const { configuredTabs, createTabs, tabSessions } = require('./tabs');
+const appLog = require('./app-log');
 
 const APP_NAME = "$APP_NAME";
 const APP_URL = "$APP_URL";
@@ -161,6 +163,7 @@ function createWindow() {
     }
   });
 
+  appLog.watch(mainWindow);
   mainWindow.setMenu(null);
 
   if (TABS.length) {
@@ -259,11 +262,13 @@ app.on('before-quit', () => {
 app.setDesktopName("$DESKTOP_FILE");
 
 const gotLock = app.requestSingleInstanceLock();
+appLog.begin(app, gotLock);
 
 if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (event, commandLine) => {
+    appLog.secondInstance(mainWindow);
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       const url = getUrlFromArgs(commandLine);
@@ -285,6 +290,7 @@ if (!gotLock) {
     const sessions = TABS.length ? tabSessions(TABS) : [session.defaultSession];
     for (const s of sessions) {
       persistSessionCookies(s.cookies);
+      appLog.watchCookies(s.cookies);
       handleDisplayMedia({ session: s, desktopCapturer, dialog, getWindow: () => mainWindow });
     }
 
@@ -308,6 +314,168 @@ if (!gotLock) {
 app.on('activate', () => {
   if (mainWindow) mainWindow.show();
 });
+EOF
+
+# ---------------- app-log.js ----------------
+
+cat <<EOF > app-log.js
+const ENABLED = "${APP_LOG:-false}" === "true";
+EOF
+cat <<'EOF' >> app-log.js
+
+// App log: records what is needed to analyse a problem afterwards, e.g. a start
+// that shows no window or a sign-in that is suddenly gone. Enabled with
+// APP_LOG="true"; written to app.log in the app's user-data folder
+// (~/.config/<FOLDER_NAME>/).
+//
+// Sign-in URLs carry tokens and page titles carry names, so neither is ever
+// written: pages appear as host names only, cookies as name and domain without
+// their value. Focus changes are recorded only for a short time after a start,
+// so the log does not become a record of when the app is used.
+
+const fs = require('fs');
+const path = require('path');
+
+const MAX_BYTES = 1024 * 1024;
+const TRIM_EVERY = 500;
+const WATCH_MS = 30 * 1000;
+const REPEAT_MS = 60 * 1000;
+const SNAPSHOTS_MS = [1000, 5000, 15000];
+const START_EVENTS = ['ready-to-show', 'show', 'hide', 'focus', 'blur', 'minimize', 'restore'];
+const BLOCK_CHECK_MS = 1000;
+const BLOCKED_MS = 2000;
+
+let file = null;
+let watchUntil = 0;
+let writes = 0;
+const recent = new Map();
+
+function hostOf(url) {
+  try {
+    const { protocol, host } = new URL(url);
+    return host || protocol;
+  } catch { return 'invalid URL'; }
+}
+
+function state(win) {
+  if (!win) return 'no window';
+  if (win.isDestroyed()) return 'window destroyed';
+  return `visible=${win.isVisible()} focused=${win.isFocused()} minimized=${win.isMinimized()}`;
+}
+
+// Logging must never keep the app from working.
+function write(message) {
+  if (!file) return;
+  try {
+    fs.appendFileSync(file, `${new Date().toISOString()} pid=${process.pid} ${message}\n`, { mode: 0o600 });
+    if (++writes % TRIM_EVERY === 0) trim();
+  } catch {}
+}
+
+// For events that can come in floods (retries): the same message at most once
+// per minute.
+function writeOnce(message) {
+  const now = Date.now();
+  if (now - (recent.get(message) ?? -Infinity) < REPEAT_MS) return;
+  if (recent.size > 1000) recent.clear();
+  recent.set(message, now);
+  write(message);
+}
+
+// Keeps the newer half once the file is too large.
+function trim() {
+  try {
+    if (fs.statSync(file).size <= MAX_BYTES) return;
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    fs.writeFileSync(file, lines.slice(Math.floor(lines.length / 2)).join('\n'));
+  } catch {}
+}
+
+function snapshots(win) {
+  watchUntil = Date.now() + WATCH_MS;
+  for (const ms of SNAPSHOTS_MS) {
+    setTimeout(() => write(`after ${ms}ms: ${state(win)}`), ms);
+  }
+}
+
+function watchPage(contents) {
+  const id = `page ${contents.id}`;
+  contents.on('did-navigate', (event, url, status) => {
+    writeOnce(`${id} opened ${hostOf(url)} status=${status}`);
+  });
+  // Sub-frames too: sites renew a sign-in in a hidden frame.
+  contents.on('did-fail-load', (event, code, description, url, isMainFrame) => {
+    if (code === -3) return; // ERR_ABORTED: replaced by another navigation
+    writeOnce(`${id} failed to load ${hostOf(url)}: ${description || code} main-frame=${isMainFrame}`);
+  });
+  contents.on('render-process-gone', (event, details) => {
+    write(`${id} process gone: ${details.reason} exit-code=${details.exitCode}`);
+  });
+  contents.on('unresponsive', () => write(`${id} unresponsive`));
+  contents.on('responsive', () => write(`${id} responsive again`));
+}
+
+// A blocked main process cannot show a window or answer a second start.
+function watchBlocking() {
+  let last = Date.now();
+  setInterval(() => {
+    const late = Date.now() - last - BLOCK_CHECK_MS;
+    last = Date.now();
+    if (late > BLOCKED_MS) write(`main process did not run for ${late}ms (blocked or suspended)`);
+  }, BLOCK_CHECK_MS).unref();
+}
+
+function begin(app, gotLock) {
+  if (!ENABLED) return;
+  file = path.join(app.getPath('userData'), 'app.log');
+  if (!gotLock) {
+    write('start: already running, handing over');
+    return;
+  }
+  trim();
+  const hidden = process.argv.includes('--start-minimized');
+  write(`start: first instance, start-minimized=${hidden} uptime=${Math.round(process.uptime() * 1000)}ms`);
+
+  app.on('web-contents-created', (event, contents) => watchPage(contents));
+  app.on('child-process-gone', (event, details) => {
+    writeOnce(`${details.type} process gone: ${details.reason} exit-code=${details.exitCode}`);
+  });
+  app.on('before-quit', () => write('quit requested'));
+  app.on('quit', (event, code) => write(`quit exit-code=${code}`));
+  watchBlocking();
+  app.whenReady().then(() => {
+    const { powerMonitor } = require('electron');
+    powerMonitor.on('suspend', () => write('computer suspends'));
+    powerMonitor.on('resume', () => write('computer resumed'));
+  });
+}
+
+function watch(win) {
+  if (!file) return;
+  write('window created');
+  for (const name of START_EVENTS) {
+    win.on(name, () => {
+      if (Date.now() < watchUntil) write(`window ${name}: ${state(win)}`);
+    });
+  }
+  snapshots(win);
+}
+
+// Lost cookies explain a lost sign-in. Replaced ones are normal and skipped.
+function watchCookies(cookies) {
+  if (!file) return;
+  cookies.on('changed', (event, cookie, cause, removed) => {
+    if (removed && cause !== 'overwrite') writeOnce(`cookie removed: ${cookie.name} ${cookie.domain} (${cause})`);
+  });
+}
+
+function secondInstance(win) {
+  if (!file) return;
+  write(`second start received: ${state(win)}`);
+  if (win) snapshots(win);
+}
+
+module.exports = { begin, watch, watchCookies, secondInstance };
 EOF
 
 # ---------------- persist-session-cookies.js ----------------
@@ -795,6 +963,9 @@ If TRAY_LINKS is set, the tray menu has one entry per link that loads its URL in
 If TABS is set, the window shows a tab bar with one tab per site. All tabs keep running in the background (notifications, presence); each has its own sign-in. The app badge shows the sum of all tabs' unread counts.
 If SAME_WINDOW_HOSTS is set, a new window the site opens to one of these hosts loads in the app window instead, when it leads to a different host than the current page (e.g. personal Teams opening an organization).
 
+App log:
+With APP_LOG="true" the app writes ~/.config/$FOLDER_NAME/app.log, so that problems (no window after a start, a lost sign-in, pages that do not load) can be analysed afterwards. It records starts, window state, visited and failed host names, crashes, suspend/resume and removed cookies (name and domain). It never records full URLs, titles, cookie values or page contents, stays on this computer and is trimmed at about 1 MB.
+
 Optional (Deep Linking & Protocol Handlers):
 If PROTOCOL_HANDLERS was set, the app registers these protocols with the OS. For full system-wide interception of HTTPS links (like Teams or ClickUp links in Thunderbird), you can configure a smart router script. See the root project README for advanced routing setup.
 
@@ -810,6 +981,7 @@ Config:
 * TRAY_LINKS: ${TRAY_LINKS:-none}
 * SAME_WINDOW_HOSTS: ${SAME_WINDOW_HOSTS:-none}
 * TABS: ${TABS:-none}
+* APP_LOG: ${APP_LOG:-false}
 EOF
 
 # Dependencies are installed before the launcher entries so that a failed install

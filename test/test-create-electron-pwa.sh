@@ -544,6 +544,71 @@ HOME="$T15b/home" bash "$GEN" test.config >/dev/null 2>&1
 OUT=$(node -e "console.log(require('$T15b/app/test-app/tabs.js').configuredTabs().length)" 2>&1)
 [[ "$OUT" == "0" ]]; check "without TABS the app keeps its single page (got $OUT)" $?
 
+# ---------------------------------------------------------------
+echo "TEST 16: APP_LOG records starts and problems, but nothing private"
+# ---------------------------------------------------------------
+T16="$BASE/t16"; mkdir -p "$T16/data" "$T16/off"; cd "$T16"
+cat > test.config <<'CFG'
+APP_NAME="Test App"
+APP_URL="https://example.com/"
+FOLDER_NAME="test-app"
+APP_LOG="true"
+CFG
+HOME="$T16/home" bash "$GEN" test.config >/dev/null 2>&1
+node --check app/test-app/main.js 2>/dev/null; check "main.js is valid JavaScript" $?
+for call in begin watch watchCookies secondInstance; do
+  grep -q "appLog.$call(" app/test-app/main.js; check "main.js calls appLog.$call" $?
+done
+cat > probe.js <<'JS'
+const { EventEmitter } = require('events');
+const log = require(process.argv[2]);
+const win = new EventEmitter();
+let visible = false;
+Object.assign(win, { isDestroyed: () => false, isVisible: () => visible, isFocused: () => false, isMinimized: () => false });
+const app = Object.assign(new EventEmitter(), { getPath: () => process.argv[3], whenReady: () => new Promise(() => {}) });
+const page = Object.assign(new EventEmitter(), { id: 7 }), cookies = new EventEmitter();
+log.begin(app, true);
+log.watchCookies(cookies);
+app.emit('web-contents-created', {}, page);
+page.emit('did-navigate', {}, 'https://login.example/authorize?code=TOPSECRET', 200);
+for (let i = 0; i < 5; i++) page.emit('did-fail-load', {}, -106, 'ERR_INTERNET_DISCONNECTED', 'https://login.example/x?code=TOPSECRET', false);
+page.emit('did-fail-load', {}, -3, 'ERR_ABORTED', 'https://aborted.example/', true);
+page.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 5 });
+cookies.emit('changed', {}, { name: 'auth', domain: '.login.example', value: 'TOPSECRET' }, 'expired', true);
+cookies.emit('changed', {}, { name: 'replaced', domain: '.login.example', value: 'TOPSECRET' }, 'overwrite', true);
+log.watch(win);
+log.secondInstance(win);
+visible = true;
+win.emit('show');
+log.begin(app, false);
+const now = Date.now;
+Date.now = () => now() + 60000; // long after the start: no longer recorded
+win.emit('hide');
+process.exit(0);
+JS
+node probe.js "$T16/app/test-app/app-log.js" "$T16/data" https://secret.example/ --start-minimized
+LOG="$(cat data/app.log 2>/dev/null)"
+grep -q 'start: first instance, start-minimized=true' <<<"$LOG"; check "the first start is recorded" $?
+grep -q 'second start received: visible=false' <<<"$LOG"; check "a second start records the window state" $?
+grep -q 'window show: visible=true' <<<"$LOG"; check "window events after a start are recorded" $?
+grep -q 'already running, handing over' <<<"$LOG"; check "the handed-over start is recorded" $?
+[[ -n "$LOG" && "$LOG" != *"window hide"* ]]; check "window events long after a start are not" $?
+grep -q 'page 7 opened login.example status=200$' <<<"$LOG"; check "a visited page is recorded by host" $?
+[[ "$(grep -c 'failed to load login.example: ERR_INTERNET_DISCONNECTED main-frame=false' <<<"$LOG")" == 1 ]]; check "repeated load failures are recorded once" $?
+[[ -n "$LOG" && "$LOG" != *aborted.example* ]]; check "aborted loads are not recorded" $?
+grep -q 'page 7 process gone: crashed' <<<"$LOG"; check "a crashed page is recorded" $?
+grep -q 'cookie removed: auth .login.example (expired)' <<<"$LOG"; check "a lost cookie is recorded" $?
+[[ -n "$LOG" && "$LOG" != *replaced* ]]; check "a replaced cookie is not" $?
+[[ -n "$LOG" && "$LOG" != *secret.example* && "$LOG" != *TOPSECRET* ]]; check "arguments, full URLs and cookie values are not recorded" $?
+head -c 1500000 /dev/zero | tr '\0' 'x' | fold -w 99 > data/app.log
+node probe.js "$T16/app/test-app/app-log.js" "$T16/data"
+[[ "$(stat -c %s data/app.log)" -lt 1048576 ]]; check "a large log is trimmed" $?
+
+sed -i '/APP_LOG/d' test.config
+HOME="$T16/home" bash "$GEN" test.config >/dev/null 2>&1
+node probe.js "$T16/app/test-app/app-log.js" "$T16/off"; RC=$?
+[[ "$RC" == 0 && ! -e off/app.log ]]; check "without APP_LOG nothing is written" $?
+
 echo ""
 echo "=============================="
 echo "PASSED: $PASS   FAILED: $FAIL"

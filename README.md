@@ -102,6 +102,7 @@ The project uses a simple bash-syntax configuration file.
 | `TRAY_LINKS` | *No* | Extra tray-menu entries that load a URL in the app window, as `"Label=https://...; Other label=https://..."`. Only `https` URLs are accepted. The window has no address bar or back button, so this reaches parts of a site the site itself links no way back to. Microsoft Teams uses it to switch between personal Teams (`teams.live.com`) and Teams for organizations, which offers no way back to personal Teams. |
 | `SAME_WINDOW_HOSTS` | *No* | Space-separated hosts. When the site opens a new window to one of them and that host differs from the current page's, the URL loads in the app window instead of a second window (which would have no tray or badge handling). New windows to the same host (pop-outs) or to other hosts (sign-in pop-ups) stay windows. Microsoft Teams uses it because personal Teams opens an organization (`teams.microsoft.com`) in a new tab. |
 | `TABS` | *No* | Several sites side by side in one window, as `"Label=https://start.url/ extra.host; Other label=https://..."`. A tab bar on top switches between them; every tab keeps running in the background, so notifications and presence stay live, and the app badge shows the sum of all tabs' unread counts. Each tab owns the host of its URL plus the listed extra hosts: when one tab opens a new window to a host another tab owns, that tab is selected and loads it. The first tab uses the app's default session (existing sign-ins stay); every other tab has its own persistent session, so sign-ins never mix. When set, `APP_URL` is not loaded. Microsoft Teams uses it for Teams for organizations and personal Teams. |
+| `APP_LOG` | *No* | Set to `"true"` to write `~/.config/<FOLDER_NAME>/app.log`, so that problems (no window after a start, a lost sign-in, pages that do not load) can be analysed afterwards. It records starts, window state, visited and failed host names, crashes, suspend/resume and removed cookies (name and domain). It never records full URLs, titles, cookie values or page contents, stays on this computer and is trimmed at about 1 MB. Set for Microsoft Teams. |
 
 ### Examples
 
@@ -131,7 +132,7 @@ INSTALL_DEPENDENCIES_AFTER_CREATION="true"
 ```
 
 `test-create-electron-pwa.sh` covers config substitution into the generated
-`main.js`, the generated `package.json`, the screen-sharing source picker, the `DISABLE_WEBAUTHN` preload, the `TRAY_LINKS` entries, the `SAME_WINDOW_HOSTS` window-open rule, the `TABS` parsing and routing, and the handling of a failed Electron
+`main.js`, the generated `package.json`, the screen-sharing source picker, the `DISABLE_WEBAUTHN` preload, the `TRAY_LINKS` entries, the `SAME_WINDOW_HOSTS` window-open rule, the `TABS` parsing and routing, the `APP_LOG` contents, and the handling of a failed Electron
 install. Each case runs the generator against a throwaway directory and an
 isolated `HOME`, with `npm` stubbed out, so your `app/` folder and real
 desktop-entry and autostart directories are left alone and nothing is
